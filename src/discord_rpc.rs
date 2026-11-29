@@ -210,7 +210,8 @@ pub fn hero_icon_url(hero_name: &str) -> Option<String> {
         "Nurse Harrow" => "nurse",
         _ => return None,
     };
-    Some(format!("{HERO_ICON_BASE_URL}/{slug}_sm.png"))
+    // `?v=2` сбрасывает серверный кэш Discord Media Proxy после кадрирования портретов под 1:1.
+    Some(format!("{HERO_ICON_BASE_URL}/{slug}_sm.png?v=2"))
 }
 
 /// Проверяет, является ли строка локальным путём к файлу (Discord IPC их не поддерживает).
@@ -1890,9 +1891,13 @@ mod tests {
                 url.starts_with("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/"),
                 "{hero}: {url}"
             );
-            assert!(url.ends_with("_sm.png"), "{hero}: {url}");
+            assert!(url.ends_with("_sm.png?v=2"), "{hero}: {url}");
             assert!(url.len() <= 256, "{hero}: превышен лимит Discord URL 256 байт");
-            let file_name = url.rsplit('/').next().expect("имя файла иконки");
+            let file_name = url
+                .rsplit('/')
+                .next()
+                .map(|s| s.split('?').next().unwrap_or(s))
+                .expect("имя файла иконки");
             let png_path = heroes_dir.join(file_name);
             let bytes = fs::read(&png_path)
                 .unwrap_or_else(|e| panic!("Отсутствует файл иконки {}: {e}", png_path.display()));
@@ -2051,7 +2056,7 @@ mod tests {
         assert_eq!(a1["state"].as_str(), Some("Silver • ShaurMeaw"));
         assert_eq!(
             a1["assets"]["large_image"].as_str(),
-            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png?v=2")
         );
         assert_eq!(a1["assets"]["large_text"].as_str(), Some("Silver"));
         assert!(a1["assets"].get("small_image").is_none());
@@ -2077,7 +2082,7 @@ mod tests {
         assert_eq!(a2["assets"]["large_text"].as_str(), Some("ShaurMeaw"));
         assert_eq!(
             a2["assets"]["small_image"].as_str(),
-            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png?v=2")
         );
         assert_eq!(a2["assets"]["small_text"].as_str(), Some("Silver"));
 
@@ -2086,7 +2091,7 @@ mod tests {
         let a3 = build_activity_json(&st, &cfg_app_first, Some("ShaurMeaw"));
         assert_eq!(
             a3["assets"]["large_image"].as_str(),
-            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png?v=2")
         );
         assert_eq!(
             a3["assets"]["small_image"].as_str(),
@@ -2128,7 +2133,7 @@ mod tests {
         assert_eq!(activity["status_display_type"].as_u64(), Some(0));
         assert_eq!(
             activity["assets"]["large_image"].as_str(),
-            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/ratking_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/ratking_sm.png?v=2")
         );
         assert_eq!(activity["assets"]["large_text"].as_str(), Some("Rat King"));
         assert_eq!(activity["type"].as_u64(), Some(0));
