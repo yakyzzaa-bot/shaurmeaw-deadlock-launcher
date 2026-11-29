@@ -17,8 +17,10 @@ pub enum UiSound {
 
 const SAMPLE_RATE: u32 = 22_050;
 
+type CachedWav = Option<(u8, Vec<u8>)>;
+
 static ACTIVE_WAV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-static WAV_CACHE: Mutex<[Option<(u8, Vec<u8>)>; 5]> = Mutex::new([const { None }; 5]);
+static WAV_CACHE: Mutex<[CachedWav; 5]> = Mutex::new([const { None }; 5]);
 
 impl UiSound {
     fn index(self) -> usize {
@@ -159,8 +161,10 @@ mod tests {
 
         let peak = |buf: &[u8]| -> i16 {
             buf[44..]
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]).saturating_abs())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| i16::from_le_bytes(c).saturating_abs())
                 .max()
                 .unwrap_or(0)
         };

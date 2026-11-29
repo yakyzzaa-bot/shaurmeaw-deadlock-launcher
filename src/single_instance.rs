@@ -3,12 +3,13 @@
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
+    use crate::win32_util::{last_error, to_wide_z, WinHandle};
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const GW_OWNER: u32 = 4;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -17,8 +18,11 @@ mod imp {
             b_initial_owner: i32,
             lp_name: *const u16,
         ) -> *mut c_void;
-        fn GetLastError() -> u32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn OpenMutexW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
     }
 
     #[link(name = "user32")]
@@ -29,59 +33,40 @@ mod imp {
             l_param: isize,
         ) -> i32;
         fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
-        fn IsIconic(h_wnd: *mut c_void) -> i32;
         fn GetWindowTextW(h_wnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
-        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
-        fn BringWindowToTop(h_wnd: *mut c_void) -> i32;
-        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
-        fn InvalidateRect(h_wnd: *mut c_void, lp_rect: *const c_void, b_erase: i32) -> i32;
-    }
-
-    fn to_wide_z(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     /// RAII-обёртка над именованным системным мьютексом Windows.
     pub struct SingleInstanceGuard {
-        handle: *mut c_void,
+        _handle: Option<WinHandle>,
     }
-
-    // Безопасно: мьютекс принадлежит процессу и освобождается при закрытии хэндла в Drop.
-    unsafe impl Send for SingleInstanceGuard {}
 
     impl SingleInstanceGuard {
         /// Захватывает именованный мьютекс. Возвращает `None`, если экземпляр уже запущен.
         pub fn acquire(mutex_name: &str) -> Option<Self> {
             let wide = to_wide_z(mutex_name);
-            let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, wide.as_ptr()) };
-            if handle.is_null() {
+            let Some(handle) = WinHandle::new(unsafe {
+                CreateMutexW(std::ptr::null_mut(), 1, wide.as_ptr())
+            }) else {
                 // Fail-open: в нестандартной песочнице не блокируем старт приложения.
-                return Some(Self {
-                    handle: std::ptr::null_mut(),
-                });
-            }
-            let last_err = unsafe { GetLastError() };
-            if last_err == ERROR_ALREADY_EXISTS {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
+                return Some(Self { _handle: None });
+            };
+            if last_error() == ERROR_ALREADY_EXISTS {
                 return None;
             }
-            Some(Self { handle })
+            Some(Self {
+                _handle: Some(handle),
+            })
         }
-    }
 
-    impl Drop for SingleInstanceGuard {
-        fn drop(&mut self) {
-            if !self.handle.is_null() {
-                unsafe {
-                    let _ = CloseHandle(self.handle);
-                }
-                self.handle = std::ptr::null_mut();
+        /// Незахватная проверка: активен ли уже именованный мьютекс другого экземпляра.
+        pub fn is_active(mutex_name: &str) -> bool {
+            let wide = to_wide_z(mutex_name);
+            let raw = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+            if let Some(_handle) = WinHandle::new(raw) {
+                return true;
             }
+            last_error() == ERROR_ACCESS_DENIED
         }
     }
 
@@ -110,6 +95,14 @@ mod imp {
         1
     }
 
+    /// Приводит окно существующего экземпляра на передний план со снятием `WS_EX_TOOLWINDOW`
+    /// и возвратом на видимую область монитора.
+    pub(crate) fn restore_existing_hwnd(hwnd: *mut c_void) {
+        if !hwnd.is_null() {
+            crate::tray::bring_window_to_front_ui_thread(hwnd as usize);
+        }
+    }
+
     /// Находит главное окно первого экземпляра по точному заголовку (или подстроке) и выводит его на передний план.
     pub fn focus_existing_window(exact_title: &str, fallback_substr: &str) -> bool {
         let wide_title = to_wide_z(exact_title);
@@ -131,16 +124,7 @@ mod imp {
             return false;
         }
 
-        unsafe {
-            if IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-        }
+        restore_existing_hwnd(hwnd);
         true
     }
 }
@@ -153,6 +137,10 @@ mod imp {
         pub fn acquire(_mutex_name: &str) -> Option<Self> {
             Some(Self)
         }
+
+        pub fn is_active(_mutex_name: &str) -> bool {
+            false
+        }
     }
 
     pub fn focus_existing_window(_exact_title: &str, _fallback_substr: &str) -> bool {
@@ -161,6 +149,8 @@ mod imp {
 }
 
 pub use imp::{focus_existing_window, SingleInstanceGuard};
+#[cfg(all(windows, test))]
+pub(crate) use imp::restore_existing_hwnd;
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -177,11 +167,19 @@ mod tests {
 
         let first = SingleInstanceGuard::acquire(&name);
         assert!(first.is_some(), "Первый захват мьютекса должен быть успешным");
+        assert!(
+            SingleInstanceGuard::is_active(&name),
+            "is_active должен видеть активный мьютекс без повторного захвата"
+        );
 
         let second = SingleInstanceGuard::acquire(&name);
         assert!(second.is_none(), "Повторный захват того же мьютекса должен отклоняться");
 
         drop(first);
+        assert!(
+            !SingleInstanceGuard::is_active(&name),
+            "После Drop мьютекс не должен считаться активным"
+        );
 
         let third = SingleInstanceGuard::acquire(&name);
         assert!(third.is_some(), "После Drop первого guard мьютекс должен освобождаться");

@@ -9,9 +9,11 @@ mod imp {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
 
     use eframe::egui;
+
+    use crate::win32_util::to_wide_z;
 
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
@@ -55,6 +57,8 @@ mod imp {
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
     const CMD_OPEN: usize = 1001;
     const CMD_PLAY: usize = 1002;
@@ -127,6 +131,23 @@ mod imp {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub(crate) struct WinRect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
@@ -181,6 +202,9 @@ mod imp {
         ) -> i32;
         fn IsWindowVisible(h_wnd: *mut c_void) -> i32;
         fn IsIconic(h_wnd: *mut c_void) -> i32;
+        fn GetWindowRect(h_wnd: *mut c_void, lp_rect: *mut WinRect) -> i32;
+        fn MonitorFromRect(lprc: *const WinRect, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
         fn InvalidateRect(h_wnd: *mut c_void, lp_rect: *const c_void, b_erase: i32) -> i32;
         fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
         fn BringWindowToTop(h_wnd: *mut c_void) -> i32;
@@ -208,13 +232,6 @@ mod imp {
     #[link(name = "shell32")]
     extern "system" {
         fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NotifyIconDataW) -> i32;
-    }
-
-    fn to_wide_z(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     fn fill_tip(buf: &mut [u16; 128], tip: &str) {
@@ -272,6 +289,48 @@ mod imp {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &raw mut nid);
         }
+    }
+
+    pub(crate) fn compute_restored_window_pos(
+        win_rect: WinRect,
+        work_area: WinRect,
+        intersects_any_monitor: bool,
+    ) -> Option<(i32, i32)> {
+        let w = (win_rect.right - win_rect.left).max(1);
+        let h = (win_rect.bottom - win_rect.top).max(1);
+        let work_w = (work_area.right - work_area.left).max(1);
+        let work_h = (work_area.bottom - work_area.top).max(1);
+
+        let inter_w = (win_rect.right.min(work_area.right) - win_rect.left.max(work_area.left)).max(0);
+        let inter_h = (win_rect.bottom.min(work_area.bottom) - win_rect.top.max(work_area.top)).max(0);
+
+        let far_offscreen = win_rect.left <= -16_000 || win_rect.top <= -16_000;
+        let too_clipped = inter_w < w.min(120) || inter_h < h.min(60);
+        if intersects_any_monitor && !far_offscreen && !too_clipped {
+            return None;
+        }
+
+        let new_x = if far_offscreen || !intersects_any_monitor {
+            work_area.left + ((work_w - w).max(0)) / 2
+        } else {
+            let max_x = (work_area.right - w.min(work_w)).max(work_area.left);
+            win_rect.left.clamp(work_area.left, max_x)
+        };
+        let new_y = if far_offscreen || !intersects_any_monitor {
+            work_area.top + ((work_h - h).max(0)) / 2
+        } else {
+            let max_y = (work_area.bottom - h.min(work_h)).max(work_area.top);
+            win_rect.top.clamp(work_area.top, max_y)
+        };
+        Some((new_x, new_y))
+    }
+
+    pub(crate) fn should_sync_tray_restore_state(
+        hidden_in_tray: bool,
+        effectively_hidden: bool,
+        minimized: bool,
+    ) -> bool {
+        hidden_in_tray && (!effectively_hidden || !minimized)
     }
 
     /// Проверяет по реальному Win32-состоянию HWND, скрыто ли окно или свёрнуто.
@@ -339,7 +398,41 @@ mod imp {
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
-            if had_tool_style {
+
+            let mut win_rect = WinRect::default();
+            let move_pos = if GetWindowRect(hwnd, &raw mut win_rect) != 0 {
+                let intersects_any = !MonitorFromRect(&raw const win_rect, MONITOR_DEFAULTTONULL).is_null();
+                let hmon = MonitorFromRect(&raw const win_rect, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi = MonitorInfo {
+                        cb_size: size_of::<MonitorInfo>() as u32,
+                        rc_monitor: WinRect::default(),
+                        rc_work: WinRect::default(),
+                        dw_flags: 0,
+                    };
+                    if GetMonitorInfoW(hmon, &raw mut mi) != 0 {
+                        compute_restored_window_pos(win_rect, mi.rc_work, intersects_any)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((nx, ny)) = move_pos {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            } else if had_tool_style {
                 let _ = SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
@@ -470,9 +563,57 @@ mod imp {
         DefWindowProcW(hwnd, msg, w_param, l_param)
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum InitState {
+        Starting,
+        Ready(usize),
+        Failed,
+    }
+
+    struct InitGuard {
+        sync: Arc<(Mutex<InitState>, Condvar)>,
+        settled: bool,
+    }
+
+    impl InitGuard {
+        fn new(sync: Arc<(Mutex<InitState>, Condvar)>) -> Self {
+            Self {
+                sync,
+                settled: false,
+            }
+        }
+
+        fn finish_ready(&mut self, hwnd: usize) {
+            self.settled = true;
+            let (lock, cvar) = &*self.sync;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = InitState::Ready(hwnd);
+            cvar.notify_all();
+        }
+
+        fn finish_failed(&mut self) {
+            if !self.settled {
+                self.settled = true;
+                let (lock, cvar) = &*self.sync;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *st == InitState::Starting {
+                    *st = InitState::Failed;
+                }
+                cvar.notify_all();
+            }
+        }
+    }
+
+    impl Drop for InitGuard {
+        fn drop(&mut self) {
+            self.finish_failed();
+        }
+    }
+
     /// Контроллер нативной иконки в области уведомлений Windows (System Tray).
     pub struct TrayController {
         tray_hwnd: Arc<AtomicUsize>,
+        init_sync: Arc<(Mutex<InitState>, Condvar)>,
         pending_play: Arc<AtomicBool>,
         pending_restore: Arc<AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
@@ -481,26 +622,50 @@ mod imp {
     impl TrayController {
         /// Запускает фоновый поток системного трея для главного окна `main_hwnd`.
         pub fn spawn(ctx: egui::Context, main_hwnd: usize) -> Option<Self> {
+            Self::spawn_inner(ctx, main_hwnd, true, false)
+        }
+
+        fn spawn_inner(
+            ctx: egui::Context,
+            main_hwnd: usize,
+            register_icon: bool,
+            force_create_fail: bool,
+        ) -> Option<Self> {
+            static CLASS_SEQ: AtomicUsize = AtomicUsize::new(1);
+
             if main_hwnd == 0 {
                 return None;
             }
             let tray_hwnd = Arc::new(AtomicUsize::new(0));
+            let init_sync = Arc::new((Mutex::new(InitState::Starting), Condvar::new()));
             let pending_play = Arc::new(AtomicBool::new(false));
             let pending_restore = Arc::new(AtomicBool::new(false));
 
             let th_hwnd = Arc::clone(&tray_hwnd);
+            let th_init = Arc::clone(&init_sync);
             let th_play = Arc::clone(&pending_play);
             let th_restore = Arc::clone(&pending_restore);
             let th_ctx = ctx;
+            let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
 
             let worker = std::thread::Builder::new()
                 .name("shaurmeaw-tray".to_owned())
+                .stack_size(1024 * 1024)
                 .spawn(move || unsafe {
-                    let h_inst = GetModuleHandleW(std::ptr::null());
-                    if h_inst.is_null() {
+                    // RAII-гард гарантирует переход из Starting в Ready или Failed даже при раннем return.
+                    let mut init_guard = InitGuard::new(th_init);
+
+                    if force_create_fail {
+                        init_guard.finish_failed();
                         return;
                     }
-                    let class_name = to_wide_z("ShaurMeawTrayClass_v1");
+
+                    let h_inst = GetModuleHandleW(std::ptr::null());
+                    if h_inst.is_null() {
+                        init_guard.finish_failed();
+                        return;
+                    }
+                    let class_name = to_wide_z(&format!("ShaurMeawTrayClass_v1_{seq}"));
                     let wc = WndClassExW {
                         cb_size: size_of::<WndClassExW>() as u32,
                         style: 0,
@@ -515,7 +680,10 @@ mod imp {
                         lpsz_class_name: class_name.as_ptr(),
                         h_icon_sm: std::ptr::null_mut(),
                     };
-                    let _ = RegisterClassExW(&raw const wc);
+                    if RegisterClassExW(&raw const wc) == 0 {
+                        init_guard.finish_failed();
+                        return;
+                    }
 
                     let wnd_name = to_wide_z("");
                     let hwnd = CreateWindowExW(
@@ -534,13 +702,20 @@ mod imp {
                     );
                     if hwnd.is_null() {
                         let _ = UnregisterClassW(class_name.as_ptr(), h_inst);
+                        init_guard.finish_failed();
                         return;
                     }
 
                     let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
                     let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
-                    let hicon =
-                        LoadImageW(h_inst, 1usize as *const u16, IMAGE_ICON, sm_w, sm_h, LR_SHARED);
+                    let hicon = LoadImageW(
+                        h_inst,
+                        std::ptr::without_provenance::<u16>(1),
+                        IMAGE_ICON,
+                        sm_w,
+                        sm_h,
+                        LR_SHARED,
+                    );
                     let taskbar_msg_name = to_wide_z("TaskbarCreated");
                     let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
 
@@ -555,8 +730,11 @@ mod imp {
                     let state_ptr = Box::into_raw(state);
                     let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-                    add_tray_icon(hwnd, hicon);
+                    if register_icon {
+                        add_tray_icon(hwnd, hicon);
+                    }
                     th_hwnd.store(hwnd as usize, Ordering::Release);
+                    init_guard.finish_ready(hwnd as usize);
 
                     let mut msg = std::mem::zeroed::<Msg>();
                     while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -572,6 +750,7 @@ mod imp {
 
             Some(Self {
                 tray_hwnd,
+                init_sync,
                 pending_play,
                 pending_restore,
                 worker: Some(worker),
@@ -590,6 +769,17 @@ mod imp {
 
         /// Корректно удаляет иконку трея и завершает поток цикла сообщений.
         pub fn shutdown(&mut self) {
+            if self.worker.is_none() {
+                return;
+            }
+            {
+                let (lock, cvar) = &*self.init_sync;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *st == InitState::Starting {
+                    st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
             let hwnd = self.tray_hwnd.swap(0, Ordering::AcqRel);
             if hwnd != 0 {
                 unsafe {
@@ -629,6 +819,121 @@ mod imp {
             assert_eq!(hidden, 0x190);
             assert_eq!(ex_style_for_tray_restore(hidden), 0x40110);
         }
+
+        #[test]
+        fn test_tray_spawn_and_immediate_shutdown_no_deadlock() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ctx = egui::Context::default();
+                for _ in 0..32 {
+                    if let Some(mut ctrl) = TrayController::spawn_inner(ctx.clone(), 1, false, false)
+                    {
+                        ctrl.shutdown();
+                    }
+                }
+                if let Some(mut real_ctrl) = TrayController::spawn(ctx.clone(), 1) {
+                    real_ctrl.shutdown();
+                }
+                if let Some(mut fail_ctrl) = TrayController::spawn_inner(ctx, 1, false, true) {
+                    fail_ctrl.shutdown();
+                }
+                let _ = tx.send(());
+            });
+
+            rx.recv_timeout(std::time::Duration::from_secs(4))
+                .expect("Deadlock при немедленном TrayController::shutdown() после spawn()");
+        }
+
+        #[test]
+        fn test_second_instance_restore_strips_toolwindow_and_moves_back_onscreen() {
+            let work = WinRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            };
+            let offscreen = WinRect {
+                left: -32000,
+                top: -32000,
+                right: -31840,
+                bottom: -31970,
+            };
+            let pos = compute_restored_window_pos(offscreen, work, false);
+            assert!(
+                pos.is_some(),
+                "окно за пределами экрана (-32000) должно переноситься в рабочую область"
+            );
+            let disconnected = WinRect {
+                left: 2500,
+                top: 100,
+                right: 3400,
+                bottom: 700,
+            };
+            assert!(
+                compute_restored_window_pos(disconnected, work, false).is_some(),
+                "окно с отключённого монитора должно вернуться на видимый экран"
+            );
+
+            // Реальный тест Win32 стилей HWND при восстановлении из трея вторым экземпляром
+            unsafe {
+                let h_inst = GetModuleHandleW(std::ptr::null());
+                let cls = to_wide_z("ShaurMeawTestRestoreWnd_v1");
+                let wc = WndClassExW {
+                    cb_size: size_of::<WndClassExW>() as u32,
+                    style: 0,
+                    lpfn_wnd_proc: DefWindowProcW,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: h_inst,
+                    h_icon: std::ptr::null_mut(),
+                    h_cursor: std::ptr::null_mut(),
+                    hbr_background: std::ptr::null_mut(),
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: cls.as_ptr(),
+                    h_icon_sm: std::ptr::null_mut(),
+                };
+                let _ = RegisterClassExW(&raw const wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_APPWINDOW as u32,
+                    cls.as_ptr(),
+                    to_wide_z("TestHidden").as_ptr(),
+                    0,
+                    100,
+                    100,
+                    200,
+                    120,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    h_inst,
+                    std::ptr::null_mut(),
+                );
+                assert!(!hwnd.is_null());
+
+                hide_window_to_tray_ui_thread(hwnd as usize);
+                crate::single_instance::restore_existing_hwnd(hwnd);
+
+                let ex_after = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let mut rect_after = WinRect::default();
+                let got_rect = GetWindowRect(hwnd, &raw mut rect_after) != 0;
+                let _ = DestroyWindow(hwnd);
+                let _ = UnregisterClassW(cls.as_ptr(), h_inst);
+
+                assert_eq!(
+                    ex_after & WS_EX_TOOLWINDOW,
+                    0,
+                    "второй экземпляр обязан снимать WS_EX_TOOLWINDOW, получено ex={ex_after:#x}"
+                );
+                assert_ne!(
+                    ex_after & WS_EX_APPWINDOW,
+                    0,
+                    "второй экземпляр обязан возвращать WS_EX_APPWINDOW, получено ex={ex_after:#x}"
+                );
+                assert!(got_rect && rect_after.left > -16_000 && rect_after.top > -16_000);
+                assert!(should_sync_tray_restore_state(true, false, true));
+                assert!(should_sync_tray_restore_state(true, true, false));
+                assert!(!should_sync_tray_restore_state(false, false, false));
+            }
+        }
     }
 }
 
@@ -643,6 +948,14 @@ mod imp {
     pub fn hide_window_to_tray_ui_thread(_main_hwnd: usize) {}
 
     pub fn bring_window_to_front_ui_thread(_main_hwnd: usize) {}
+
+    pub(crate) fn should_sync_tray_restore_state(
+        hidden_in_tray: bool,
+        effectively_hidden: bool,
+        minimized: bool,
+    ) -> bool {
+        hidden_in_tray && (!effectively_hidden || !minimized)
+    }
 
     pub struct TrayController;
 
@@ -664,3 +977,4 @@ pub use imp::{
     bring_window_to_front_ui_thread, hide_window_to_tray_ui_thread, is_window_really_hidden,
     TrayController,
 };
+pub(crate) use imp::should_sync_tray_restore_state;

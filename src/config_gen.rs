@@ -292,6 +292,7 @@ mod tests {
 
         let args = build_launch_args(&s);
         assert!(args.iter().any(|a| a == "-forcenovsync"));
+        assert!(args.iter().any(|a| a == "-condebug"));
 
         s.apply_optimization_profile(OptimizationProfile::StandardReset);
         let cfg_std = build_autoexec(&s);

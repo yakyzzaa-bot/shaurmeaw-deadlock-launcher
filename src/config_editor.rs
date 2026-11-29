@@ -1208,7 +1208,7 @@ struct VdfLineParts<'a> {
 }
 
 /// Выделяет первую пару токенов VDF из одной строки (учитывая кавычки и `//`).
-fn parse_vdf_line<'a>(line: &'a str) -> Option<VdfLineParts<'a>> {
+fn parse_vdf_line(line: &str) -> Option<VdfLineParts<'_>> {
     let trimmed_start = line.len() - line.trim_start_matches([' ', '\t']).len();
     let rest = line.get(trimmed_start..)?;
     if rest.is_empty() {
@@ -1461,7 +1461,7 @@ fn looks_like_commented_cfg_command(key: &str, raw_val: &str, kind: ConfigKind) 
         || v.eq_ignore_ascii_case("false")
 }
 
-fn parse_cfg_line<'a>(line: &'a str) -> Option<CfgLineParts<'a>> {
+fn parse_cfg_line(line: &str) -> Option<CfgLineParts<'_>> {
     let trimmed_start = line.len() - line.trim_start_matches([' ', '\t']).len();
     let rest = line.get(trimmed_start..)?;
     if rest.is_empty() {

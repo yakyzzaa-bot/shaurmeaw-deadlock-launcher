@@ -102,12 +102,12 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
 
     let shaurmeaw_path = dir.join(format!("{PRESET_SHAURMEAW}.txt"));
     if !shaurmeaw_path.exists() {
-        save_preset_in(dir, PRESET_SHAURMEAW, crate::embedded::shaurmeaw_video())?;
+        save_preset_in(dir, PRESET_SHAURMEAW, &crate::embedded::shaurmeaw_video())?;
     }
 
     let valve_path = dir.join(format!("{PRESET_VALVE}.txt"));
     if !valve_path.exists() {
-        save_preset_in(dir, PRESET_VALVE, crate::embedded::valve_video())?;
+        save_preset_in(dir, PRESET_VALVE, &crate::embedded::valve_video())?;
     }
 
     Ok(())
@@ -161,14 +161,21 @@ fn rank(name: &str) -> u8 {
 
 pub fn read_preset_in(dir: &Path, name: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.txt"));
+    if !dir.exists() {
+        return Err(format!(
+            "Не удалось прочитать video-пресет «{clean}»: папка не найдена"
+        ));
+    }
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.txt")), dir)?;
     crate::fs_safe::read_text_lossy_with_retry(&path)
         .map_err(|e| format!("Не удалось прочитать video-пресет «{clean}»: {e}"))
 }
 
 pub fn save_preset_in(dir: &Path, name: &str, content: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.txt"));
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Не удалось создать папку video-пресетов: {e}"))?;
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.txt")), dir)?;
     crate::fs_safe::atomic_write_with_retry(&path, content.as_bytes())
         .map_err(|e| format!("Не удалось сохранить video-пресет «{clean}»: {e}"))?;
     Ok(clean)
@@ -204,8 +211,7 @@ pub fn create_from_current_in(
 }
 
 pub fn import_from_file_in(dir: &Path, src: &Path) -> Result<String, String> {
-    let content = crate::fs_safe::read_text_lossy_with_retry(src)
-        .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+    let content = crate::fs_safe::read_safe_import_text(src, 2 * 1024 * 1024)?;
     validate_video_cfg_text(&content)?;
     let fallback = src
         .file_stem()
@@ -216,10 +222,11 @@ pub fn import_from_file_in(dir: &Path, src: &Path) -> Result<String, String> {
 
 pub fn delete_preset_in(dir: &Path, name: &str) -> Result<(), String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.txt"));
-    if !path.exists() {
+    let raw_path = dir.join(format!("{clean}.txt"));
+    if !raw_path.exists() {
         return Err(format!("video-пресет «{clean}» не найден"));
     }
+    let path = crate::fs_safe::ensure_safe_path_within(&raw_path, dir)?;
     fs::remove_file(&path).map_err(|e| format!("Не удалось удалить пресет: {e}"))
 }
 
@@ -533,9 +540,22 @@ fn save_timestamped_video_backup(backups_dir: &Path, src: &Path) -> Result<Optio
         dst = backups_dir.join(format!("video_{stamp}_{idx}.txt"));
         idx += 1;
     }
-    crate::fs_safe::atomic_write_with_retry(&dst, &bytes)
+    let safe_dst = crate::fs_safe::ensure_safe_path_within(&dst, backups_dir)?;
+    crate::fs_safe::atomic_write_with_retry(&safe_dst, &bytes)
         .map_err(|e| format!("Не удалось создать бэкап video.txt: {e}"))?;
-    Ok(Some(dst))
+    Ok(Some(safe_dst))
+}
+
+fn safe_video_target_path(s: &Settings, path: &Path) -> Result<PathBuf, String> {
+    let citadel_root = Path::new(&s.game_path).join("game").join("citadel");
+    let userdata_root = Path::new(&s.steam_path).join("userdata");
+    if !s.game_path.is_empty() && path.starts_with(&citadel_root) {
+        crate::fs_safe::ensure_safe_path_within(path, &citadel_root)
+    } else if !s.steam_path.is_empty() && path.starts_with(&userdata_root) {
+        crate::fs_safe::ensure_safe_path_within(path, &userdata_root)
+    } else {
+        Err("Целевой путь video.txt выходит за пределы папки Deadlock или Steam userdata".into())
+    }
 }
 
 pub fn apply_video_preset_in(
@@ -566,11 +586,12 @@ pub fn apply_video_preset_in(
 
     let mut written = 0usize;
     for path in &targets {
-        if let Some(parent) = path.parent() {
+        let safe_path = safe_video_target_path(s, path)?;
+        if let Some(parent) = safe_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
         }
-        let existing_text = crate::fs_safe::read_text_lossy_with_retry(path).ok();
+        let existing_text = crate::fs_safe::read_text_lossy_with_retry(&safe_path).ok();
         let adapted = adapt_video_cfg_for_machine(
             &preset_text,
             existing_text.as_deref(),
@@ -578,7 +599,7 @@ pub fn apply_video_preset_in(
             s.video_preserve_resolution,
         );
 
-        crate::fs_safe::atomic_write_with_retry(path, adapted.as_bytes()).map_err(|e| {
+        crate::fs_safe::atomic_write_with_retry(&safe_path, adapted.as_bytes()).map_err(|e| {
             if e.kind() == ErrorKind::PermissionDenied {
                 format!(
                     "Нет прав на запись {}: {e}. Снимите «Только чтение», проверьте антивирус или запустите ShaurMeaw.exe от имени администратора.",
@@ -626,9 +647,10 @@ pub fn reset_video_for_valve_autogen_in(
     let mut deleted = 0usize;
     for path in &targets {
         if path.exists() {
-            crate::fs_safe::clear_readonly(path);
-            fs::remove_file(path)
-                .map_err(|e| format!("Не удалось удалить {}: {e}", path.display()))?;
+            let safe_path = safe_video_target_path(s, path)?;
+            crate::fs_safe::clear_readonly(&safe_path);
+            fs::remove_file(&safe_path)
+                .map_err(|e| format!("Не удалось удалить {}: {e}", safe_path.display()))?;
             deleted += 1;
         }
     }
@@ -699,7 +721,7 @@ mod tests {
 
         // Сохраняем GPU ID, но меняем разрешение согласно пресету
         let gpu_only = adapt_video_cfg_for_machine(
-            crate::embedded::shaurmeaw_video(),
+            &crate::embedded::shaurmeaw_video(),
             Some(existing_pc),
             true,
             false,
@@ -711,7 +733,7 @@ mod tests {
 
         // Сохраняем и GPU ID, и разрешение текущего ПК (включая недостающие ключи monitor_index / aspectratiomode)
         let both = adapt_video_cfg_for_machine(
-            crate::embedded::shaurmeaw_video(),
+            &crate::embedded::shaurmeaw_video(),
             Some(existing_pc),
             true,
             true,
@@ -763,13 +785,15 @@ mod tests {
             fs::set_permissions(p, perms).unwrap();
         }
 
-        let mut s = Settings::default();
-        s.steam_path = steam_dir.display().to_string();
-        s.game_path = game_dir.display().to_string();
-        s.video_preserve_gpu_ids = true;
-        s.video_preserve_resolution = false;
-        s.video_apply_all_accounts = false;
-        s.video_set_readonly = true;
+        let mut s = Settings {
+            steam_path: steam_dir.display().to_string(),
+            game_path: game_dir.display().to_string(),
+            video_preserve_gpu_ids: true,
+            video_preserve_resolution: false,
+            video_apply_all_accounts: false,
+            video_set_readonly: true,
+            ..Default::default()
+        };
 
         // Применяем для активного аккаунта 111111 -> обновятся user1 и game_cfg, но не user2
         let msg = apply_video_preset_in(

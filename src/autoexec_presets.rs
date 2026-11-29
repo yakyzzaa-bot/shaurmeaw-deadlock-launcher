@@ -54,7 +54,7 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
 
     let shaurmeaw_path = dir.join(format!("{PRESET_SHAURMEAW}.cfg"));
     if !shaurmeaw_path.exists() {
-        save_preset_in(dir, PRESET_SHAURMEAW, crate::embedded::shaurmeaw_autoexec())?;
+        save_preset_in(dir, PRESET_SHAURMEAW, &crate::embedded::shaurmeaw_autoexec())?;
     }
 
     let valve_path = dir.join(format!("{PRESET_VALVE}.cfg"));
@@ -113,14 +113,21 @@ fn rank(name: &str) -> u8 {
 
 pub fn read_preset_in(dir: &Path, name: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.cfg"));
+    if !dir.exists() {
+        return Err(format!(
+            "Не удалось прочитать autoexec-пресет «{clean}»: папка не найдена"
+        ));
+    }
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.cfg")), dir)?;
     crate::fs_safe::read_text_lossy_with_retry(&path)
         .map_err(|e| format!("Не удалось прочитать autoexec-пресет «{clean}»: {e}"))
 }
 
 pub fn save_preset_in(dir: &Path, name: &str, content: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.cfg"));
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Не удалось создать папку autoexec-пресетов: {e}"))?;
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.cfg")), dir)?;
     crate::fs_safe::atomic_write_with_retry(&path, content.as_bytes())
         .map_err(|e| format!("Не удалось сохранить autoexec-пресет «{clean}»: {e}"))?;
     Ok(clean)
@@ -137,8 +144,7 @@ pub fn create_from_current_in(dir: &Path, game_path: &Path, name: &str) -> Resul
 }
 
 pub fn import_from_file_in(dir: &Path, src: &Path) -> Result<String, String> {
-    let content = crate::fs_safe::read_text_lossy_with_retry(src)
-        .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+    let content = crate::fs_safe::read_safe_import_text(src, 2 * 1024 * 1024)?;
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -151,10 +157,11 @@ pub fn delete_preset_in(dir: &Path, name: &str) -> Result<(), String> {
     if clean == PRESET_SHAURMEAW || clean == PRESET_VALVE {
         return Err("Встроенный пресет нельзя удалить".into());
     }
-    let path = dir.join(format!("{clean}.cfg"));
-    if !path.exists() {
+    let raw_path = dir.join(format!("{clean}.cfg"));
+    if !raw_path.exists() {
         return Err(format!("Пресет «{clean}» не найден"));
     }
+    let path = crate::fs_safe::ensure_safe_path_within(&raw_path, dir)?;
     fs::remove_file(&path).map_err(|e| format!("Не удалось удалить пресет: {e}"))
 }
 

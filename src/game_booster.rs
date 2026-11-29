@@ -52,11 +52,13 @@ pub fn compute_affinity_mask_without_cpu0(sys_mask: usize) -> Option<usize> {
 }
 
 /// Показывает, активен ли сейчас 1 мс системный таймер Windows.
+#[allow(dead_code)]
 pub fn is_high_res_timer_active() -> bool {
     TIMER_1MS_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Показывает, переключена ли схема питания на «Высокую производительность» лаунчером.
+#[allow(dead_code)]
 pub fn is_power_plan_boosted() -> bool {
     POWER_PLAN_BOOSTED.load(Ordering::Acquire)
 }
@@ -134,107 +136,26 @@ pub fn clean_console_log_if_oversized(
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::atomic::Ordering;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
+
+    use crate::win32_util::{
+        self, WinGuid, WinHandle, BELOW_NORMAL_PRIORITY_CLASS, GUID_HIGH_PERFORMANCE,
+        HIGH_PRIORITY_CLASS, MAX_WAIT_HANDLES, NORMAL_PRIORITY_CLASS, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
 
     use super::{
         compute_affinity_mask_without_cpu0, WindowsTweaksStatus, LAUNCHER_THROTTLED,
         NOTIFY_FILE_AND_WRITE, POWER_PLAN_BOOSTED, TIMER_1MS_ACTIVE,
     };
 
-    const PROCESS_SET_INFORMATION: u32 = 0x0200;
-    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
-    const WAIT_OBJECT_0: u32 = 0x0000_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    const MAXIMUM_WAIT_OBJECTS: usize = 4;
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct WinGuid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    /// Стандартный GUID схемы питания Windows «Высокая производительность» (`8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`).
-    const GUID_HIGH_PERFORMANCE: WinGuid = WinGuid {
-        data1: 0x8c5e_7fda,
-        data2: 0xe8bf,
-        data3: 0x4a96,
-        data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c],
-    };
 
     static SAVED_POWER_PLAN: Mutex<Option<WinGuid>> = Mutex::new(None);
 
-    #[repr(C)]
-    pub(super) struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        pub(super) working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
-        fn GetProcessAffinityMask(
-            h_process: *mut c_void,
-            lp_process_affinity_mask: *mut usize,
-            lp_system_affinity_mask: *mut usize,
-        ) -> i32;
-        fn SetProcessAffinityMask(h_process: *mut c_void, dw_process_affinity_mask: usize) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-        fn LoadLibraryExW(
-            lp_lib_file_name: *const u16,
-            h_file: *mut c_void,
-            dw_flags: u32,
-        ) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
-
-        fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
-        fn K32GetProcessMemoryInfo(
-            h_process: *mut c_void,
-            ppsmem_counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
-        fn SetProcessWorkingSetSize(
-            h_process: *mut c_void,
-            dw_minimum_working_set_size: usize,
-            dw_maximum_working_set_size: usize,
-        ) -> i32;
-
-        fn CreateEventW(
-            lp_event_attributes: *mut c_void,
-            b_manual_reset: i32,
-            b_initial_state: i32,
-            lp_name: *const u16,
-        ) -> *mut c_void;
-        fn SetEvent(h_event: *mut c_void) -> i32;
-        fn WaitForMultipleObjects(
-            n_count: u32,
-            lp_handles: *const *mut c_void,
-            b_wait_all: i32,
-            dw_milliseconds: u32,
-        ) -> u32;
-
         fn FindFirstChangeNotificationW(
             lp_path_name: *const u16,
             b_watch_subtree: i32,
@@ -242,12 +163,6 @@ mod win_impl {
         ) -> *mut c_void;
         fn FindNextChangeNotification(h_change_handle: *mut c_void) -> i32;
         fn FindCloseChangeNotification(h_change_handle: *mut c_void) -> i32;
-    }
-
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(u_period: u32) -> u32;
-        fn timeEndPeriod(u_period: u32) -> u32;
     }
 
     #[link(name = "user32")]
@@ -263,97 +178,20 @@ mod win_impl {
         fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
 
-    type PowerGetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *mut *mut WinGuid) -> u32;
-    type PowerSetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *const WinGuid) -> u32;
-
-    struct PowrProfApi {
-        get_active_scheme: PowerGetActiveSchemeFn,
-        set_active_scheme: PowerSetActiveSchemeFn,
-    }
-
-    fn powrprof_api() -> Option<&'static PowrProfApi> {
-        static API: OnceLock<Option<PowrProfApi>> = OnceLock::new();
-        API.get_or_init(|| unsafe {
-            let wide: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
-            let mut module = LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if module.is_null() {
-                module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0);
-            }
-            if module.is_null() {
-                return None;
-            }
-            let get_raw = GetProcAddress(module, b"PowerGetActiveScheme\0".as_ptr());
-            let set_raw = GetProcAddress(module, b"PowerSetActiveScheme\0".as_ptr());
-            if get_raw.is_null() || set_raw.is_null() {
-                return None;
-            }
-            Some(PowrProfApi {
-                get_active_scheme: std::mem::transmute::<*const c_void, PowerGetActiveSchemeFn>(
-                    get_raw,
-                ),
-                set_active_scheme: std::mem::transmute::<*const c_void, PowerSetActiveSchemeFn>(
-                    set_raw,
-                ),
-            })
-        })
-        .as_ref()
-    }
-
-    struct WinHandle(*mut c_void);
-
-    impl WinHandle {
-        fn new(raw: *mut c_void) -> Option<Self> {
-            (!raw.is_null() && raw != INVALID_HANDLE_VALUE).then_some(Self(raw))
-        }
-    }
-
-    impl Drop for WinHandle {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
     pub fn trim_memory() -> bool {
-        unsafe {
-            let h = GetCurrentProcess();
-            let a = K32EmptyWorkingSet(h) != 0;
-            let b = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX) != 0;
-            a || b
-        }
+        win32_util::trim_current_working_set()
     }
 
     pub fn current_working_set_bytes() -> u64 {
-        unsafe {
-            let mut pmc: ProcessMemoryCounters = zeroed();
-            pmc.cb = size_of::<ProcessMemoryCounters>() as u32;
-            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-                pmc.working_set_size as u64
-            } else {
-                0
-            }
-        }
+        win32_util::current_working_set_bytes()
     }
 
     pub fn set_process_high_priority(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        unsafe {
-            let Some(h) = WinHandle::new(OpenProcess(PROCESS_SET_INFORMATION, 0, pid)) else {
-                return false;
-            };
-            SetPriorityClass(h.0, HIGH_PRIORITY_CLASS) != 0
-        }
+        win32_util::set_process_priority_class(Some(pid), HIGH_PRIORITY_CLASS)
     }
 
     pub fn set_launcher_low_priority() -> bool {
-        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) != 0 };
+        let ok = win32_util::set_process_priority_class(None, BELOW_NORMAL_PRIORITY_CLASS);
         if ok {
             LAUNCHER_THROTTLED.store(true, Ordering::Relaxed);
         }
@@ -361,13 +199,14 @@ mod win_impl {
     }
 
     pub fn restore_launcher_priority() -> bool {
-        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) != 0 };
+        let ok = win32_util::set_process_priority_class(None, NORMAL_PRIORITY_CLASS);
         if ok {
             LAUNCHER_THROTTLED.store(false, Ordering::Relaxed);
         }
         ok
     }
 
+    #[allow(dead_code)]
     pub fn enable_high_res_timer() -> bool {
         if TIMER_1MS_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -375,7 +214,7 @@ mod win_impl {
         {
             return true;
         }
-        if unsafe { timeBeginPeriod(1) } == 0 {
+        if win32_util::time_begin_period(1) {
             true
         } else {
             TIMER_1MS_ACTIVE.store(false, Ordering::Release);
@@ -388,39 +227,29 @@ mod win_impl {
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
+            win32_util::time_end_period(1);
         }
     }
 
+    #[allow(dead_code)]
     pub fn enable_high_perf_power_plan() -> bool {
         if POWER_PLAN_BOOSTED.load(Ordering::Acquire) {
             return true;
         }
-        let Some(api) = powrprof_api() else {
+        let Some(cur_guid) = win32_util::active_power_scheme() else {
             return false;
         };
-        unsafe {
-            let mut cur_ptr: *mut WinGuid = std::ptr::null_mut();
-            if (api.get_active_scheme)(std::ptr::null_mut(), &mut cur_ptr) != 0 || cur_ptr.is_null()
-            {
-                return false;
+        if cur_guid == GUID_HIGH_PERFORMANCE {
+            return true;
+        }
+        if win32_util::set_power_scheme(&GUID_HIGH_PERFORMANCE) {
+            if let Ok(mut saved) = SAVED_POWER_PLAN.lock() {
+                *saved = Some(cur_guid);
             }
-            let cur_guid = *cur_ptr;
-            LocalFree(cur_ptr.cast::<c_void>());
-            if cur_guid == GUID_HIGH_PERFORMANCE {
-                return true;
-            }
-            if (api.set_active_scheme)(std::ptr::null_mut(), &GUID_HIGH_PERFORMANCE) == 0 {
-                if let Ok(mut saved) = SAVED_POWER_PLAN.lock() {
-                    *saved = Some(cur_guid);
-                }
-                POWER_PLAN_BOOSTED.store(true, Ordering::Release);
-                true
-            } else {
-                false
-            }
+            POWER_PLAN_BOOSTED.store(true, Ordering::Release);
+            true
+        } else {
+            false
         }
     }
 
@@ -429,66 +258,17 @@ mod win_impl {
             return false;
         }
         let prev = SAVED_POWER_PLAN.lock().ok().and_then(|mut g| g.take());
-        if let Some(guid) = prev {
-            let Some(api) = powrprof_api() else {
-                return false;
-            };
-            unsafe { (api.set_active_scheme)(std::ptr::null_mut(), &guid) == 0 }
-        } else {
-            false
-        }
+        prev.is_some_and(|guid| win32_util::set_power_scheme(&guid))
     }
 
     pub fn optimize_process_affinity_no_cpu0(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        unsafe {
-            let Some(h) =
-                WinHandle::new(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid))
-            else {
-                return false;
-            };
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            if GetProcessAffinityMask(h.0, &mut proc_mask, &mut sys_mask) != 0 {
-                if let Some(target) = compute_affinity_mask_without_cpu0(sys_mask) {
-                    if proc_mask == target {
-                        true
-                    } else {
-                        SetProcessAffinityMask(h.0, target) != 0
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        }
+        win32_util::update_process_affinity(pid, |_, sys_mask| {
+            compute_affinity_mask_without_cpu0(sys_mask)
+        })
     }
 
     pub fn restore_process_affinity(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        unsafe {
-            let Some(h) =
-                WinHandle::new(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid))
-            else {
-                return false;
-            };
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            if GetProcessAffinityMask(h.0, &mut proc_mask, &mut sys_mask) != 0 && sys_mask != 0 {
-                if proc_mask == sys_mask {
-                    true
-                } else {
-                    SetProcessAffinityMask(h.0, sys_mask) != 0
-                }
-            } else {
-                false
-            }
-        }
+        win32_util::update_process_affinity(pid, |_, sys_mask| Some(sys_mask))
     }
 
     fn game_exe_key_string(game_path: &Path) -> Option<String> {
@@ -595,6 +375,31 @@ mod win_impl {
         Ok(())
     }
 
+    pub(crate) fn merge_appcompat_layers(
+        existing: Option<&str>,
+        disable_fso: bool,
+    ) -> Option<String> {
+        let mut flags: Vec<&str> = Vec::new();
+        if let Some(raw) = existing {
+            for tok in raw.split_whitespace() {
+                if tok == "~" || tok.eq_ignore_ascii_case("DISABLEDXMAXIMIZEDWINDOWEDMODE") {
+                    continue;
+                }
+                if !flags.iter().any(|f| f.eq_ignore_ascii_case(tok)) {
+                    flags.push(tok);
+                }
+            }
+        }
+        if disable_fso {
+            flags.push("DISABLEDXMAXIMIZEDWINDOWEDMODE");
+        }
+        if flags.is_empty() {
+            None
+        } else {
+            Some(format!("~ {}", flags.join(" ")))
+        }
+    }
+
     pub fn set_deadlock_disable_fso(game_path: &Path, disable: bool) -> Result<(), String> {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
@@ -605,19 +410,20 @@ mod win_impl {
         let (key, _) = hkcu
             .create_subkey(r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers")
             .map_err(|e| format!("Не удалось открыть AppCompatFlags\\Layers: {e}"))?;
-        if disable {
-            key.set_value(&exe_key, &"~ DISABLEDXMAXIMIZEDWINDOWEDMODE")
-                .map_err(|e| format!("Не удалось отключить Fullscreen Optimizations: {e}"))?;
-        } else if let Ok(existing) = key.get_value::<String, _>(&exe_key) {
-            let cleaned: Vec<&str> = existing
-                .split_whitespace()
-                .filter(|t| *t != "DISABLEDXMAXIMIZEDWINDOWEDMODE" && *t != "~")
-                .collect();
-            if cleaned.is_empty() {
-                let _ = key.delete_value(&exe_key);
-            } else {
-                let next = format!("~ {}", cleaned.join(" "));
-                let _ = key.set_value(&exe_key, &next);
+        let existing = key.get_value::<String, _>(&exe_key).ok();
+        match merge_appcompat_layers(existing.as_deref(), disable) {
+            Some(next) => {
+                if disable {
+                    key.set_value(&exe_key, &next)
+                        .map_err(|e| format!("Не удалось отключить Fullscreen Optimizations: {e}"))?;
+                } else {
+                    let _ = key.set_value(&exe_key, &next);
+                }
+            }
+            None => {
+                if existing.is_some() {
+                    let _ = key.delete_value(&exe_key);
+                }
             }
         }
         Ok(())
@@ -657,35 +463,20 @@ mod win_impl {
 
     /// Нативное событие пробуждения фонового потока (`CreateEventW`, auto-reset).
     pub struct WinEvent {
-        handle: *mut c_void,
+        handle: WinHandle,
     }
-
-    // Безопасно: Win32 Event handle потокобезопасен для SetEvent / WaitForMultipleObjects / CloseHandle.
-    unsafe impl Send for WinEvent {}
-    unsafe impl Sync for WinEvent {}
 
     impl WinEvent {
         pub fn new() -> Option<Self> {
-            let h = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
-            if h.is_null() || h == INVALID_HANDLE_VALUE {
-                None
-            } else {
-                Some(Self { handle: h })
-            }
+            win32_util::create_auto_reset_event().map(|handle| Self { handle })
         }
 
         pub fn signal(&self) {
-            unsafe {
-                let _ = SetEvent(self.handle);
-            }
+            win32_util::set_event(&self.handle);
         }
-    }
 
-    impl Drop for WinEvent {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
+        pub(crate) fn raw_handle(&self) -> *mut c_void {
+            self.handle.raw()
         }
     }
 
@@ -702,11 +493,7 @@ mod win_impl {
             if !dir.is_dir() {
                 return None;
             }
-            let wide: Vec<u16> = dir
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = win32_util::to_wide_os_z(dir.as_os_str());
             let h = unsafe {
                 FindFirstChangeNotificationW(
                     wide.as_ptr(),
@@ -744,17 +531,15 @@ mod win_impl {
         dirs: &[&DirChangeHandle],
         timeout_ms: u32,
     ) -> WaitOutcome {
-        let mut handles: [*mut c_void; MAXIMUM_WAIT_OBJECTS] = [std::ptr::null_mut(); MAXIMUM_WAIT_OBJECTS];
-        handles[0] = wake.handle;
-        let dir_count = dirs.len().min(MAXIMUM_WAIT_OBJECTS - 1);
+        let mut handles: [*mut c_void; MAX_WAIT_HANDLES] = [std::ptr::null_mut(); MAX_WAIT_HANDLES];
+        handles[0] = wake.raw_handle();
+        let dir_count = dirs.len().min(MAX_WAIT_HANDLES - 1);
         for (idx, dir) in dirs.iter().take(dir_count).enumerate() {
             handles[idx + 1] = dir.handle;
         }
         let total = 1 + dir_count;
 
-        let res = unsafe {
-            WaitForMultipleObjects(total as u32, handles.as_ptr(), 0, timeout_ms)
-        };
+        let res = win32_util::wait_for_multiple_handles(&handles[..total], false, timeout_ms);
         if res == WAIT_OBJECT_0 {
             WaitOutcome::Woken
         } else if res > WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + total as u32 {
@@ -880,12 +665,14 @@ mod win_impl {
         false
     }
 
+    #[allow(dead_code)]
     pub fn enable_high_res_timer() -> bool {
         false
     }
 
     pub fn disable_high_res_timer() {}
 
+    #[allow(dead_code)]
     pub fn enable_high_perf_power_plan() -> bool {
         false
     }
@@ -971,13 +758,15 @@ mod win_impl {
 
 pub use win_impl::{
     apply_all_windows_tweaks, current_working_set_bytes, disable_high_res_timer,
-    enable_high_perf_power_plan, enable_high_res_timer, inspect_windows_tweaks,
-    optimize_process_affinity_no_cpu0, restore_launcher_priority, restore_power_plan,
-    restore_process_affinity, revert_all_windows_tweaks, set_deadlock_disable_fso,
-    set_deadlock_high_perf_gpu, set_disable_game_dvr, set_launcher_low_priority,
-    set_process_high_priority, set_windows_game_mode, switch_process_window_to_english_layout,
-    trim_memory, wait_event_or_dirs, DirChangeHandle, WaitOutcome, WinEvent,
+    inspect_windows_tweaks, optimize_process_affinity_no_cpu0, restore_launcher_priority,
+    restore_power_plan, restore_process_affinity, revert_all_windows_tweaks,
+    set_deadlock_disable_fso, set_deadlock_high_perf_gpu, set_disable_game_dvr,
+    set_launcher_low_priority, set_process_high_priority, set_windows_game_mode,
+    switch_process_window_to_english_layout, trim_memory, wait_event_or_dirs, DirChangeHandle,
+    WaitOutcome, WinEvent,
 };
+#[allow(unused_imports)]
+pub use win_impl::{enable_high_perf_power_plan, enable_high_res_timer};
 
 /// Безопасно откатывает все временные системные бусты времени матча.
 pub fn restore_all_runtime_boosts() {
@@ -1007,7 +796,7 @@ mod tests {
     #[test]
     fn test_working_set_and_trim_memory_smoke() {
         assert_eq!(
-            size_of::<win_impl::ProcessMemoryCounters>(),
+            std::mem::size_of::<crate::win32_util::ProcessMemoryCounters>(),
             72,
             "Размер PROCESS_MEMORY_COUNTERS на Win64 должен быть 72 байта"
         );
@@ -1111,5 +900,24 @@ mod tests {
     #[test]
     fn test_windows_tweaks_inspect_smoke() {
         let _status = inspect_windows_tweaks(Path::new("."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_appcompat_layers_preserves_existing_flags_when_disabling_fso() {
+        let enabled = win_impl::merge_appcompat_layers(
+            Some("~ HIGHDPIAWARE RUNASADMIN"),
+            true,
+        )
+        .expect("ожидалось обновлённое значение AppCompatFlags\\Layers");
+        assert!(enabled.contains("DISABLEDXMAXIMIZEDWINDOWEDMODE"));
+        assert!(enabled.contains("HIGHDPIAWARE"), "потерян HIGHDPIAWARE: {enabled}");
+        assert!(enabled.contains("RUNASADMIN"), "потерян RUNASADMIN: {enabled}");
+
+        let reverted = win_impl::merge_appcompat_layers(Some(&enabled), false)
+            .expect("при выключении FSO пользовательские флаги должны остаться");
+        assert!(!reverted.contains("DISABLEDXMAXIMIZEDWINDOWEDMODE"));
+        assert!(reverted.contains("HIGHDPIAWARE"));
+        assert!(reverted.contains("RUNASADMIN"));
     }
 }

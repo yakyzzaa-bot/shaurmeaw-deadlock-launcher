@@ -1,6 +1,4 @@
-//! Ленивая распаковка встроенных ресурсов, сжатых на этапе сборки (`DEFLATE`).
-
-use std::sync::OnceLock;
+//! Ленивая распаковка встроенных ресурсов по требованию, сжатых на этапе сборки (`DEFLATE`).
 
 fn inflate_bytes(compressed: &[u8]) -> Vec<u8> {
     miniz_oxide::inflate::decompress_to_vec(compressed).unwrap_or_default()
@@ -17,34 +15,24 @@ fn inflate_str(compressed: &[u8]) -> String {
 macro_rules! embedded_str {
     ($fn_name:ident, $doc:literal, $file:literal) => {
         #[doc = $doc]
-        pub fn $fn_name() -> &'static str {
-            static CACHE: OnceLock<String> = OnceLock::new();
-            CACHE
-                .get_or_init(|| {
-                    inflate_str(include_bytes!(concat!(env!("OUT_DIR"), "/", $file)))
-                })
-                .as_str()
+        pub fn $fn_name() -> String {
+            inflate_str(include_bytes!(concat!(env!("OUT_DIR"), "/", $file)))
         }
     };
 }
 
-/// Встроенный ресурс иконки 128×128 RGBA (распаковывается однократно при первом обращении).
-pub fn icon_128_rgba() -> &'static [u8] {
+/// Встроенный ресурс иконки 128×128 RGBA (распаковывается по запросу без постоянного буфера в куче).
+pub fn icon_128_rgba() -> Vec<u8> {
     const EXPECTED_LEN: usize = 128 * 128 * 4;
-    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let decoded = inflate_bytes(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/icon_128.rgba.deflate"
-            )));
-            if decoded.len() == EXPECTED_LEN {
-                decoded
-            } else {
-                vec![0u8; EXPECTED_LEN]
-            }
-        })
-        .as_slice()
+    let decoded = inflate_bytes(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/icon_128.rgba.deflate"
+    )));
+    if decoded.len() == EXPECTED_LEN {
+        decoded
+    } else {
+        vec![0u8; EXPECTED_LEN]
+    }
 }
 
 embedded_str!(
@@ -89,24 +77,33 @@ mod tests {
 
     #[test]
     fn test_embedded_assets_inflate_cleanly() {
-        assert_eq!(icon_128_rgba(), include_bytes!("../assets/icon_128.rgba"));
+        assert_eq!(icon_128_rgba().as_slice(), include_bytes!("../assets/icon_128.rgba"));
         assert_eq!(
-            valve_vanilla_gi(),
+            valve_vanilla_gi().as_str(),
             include_str!("../assets/valve_official_gameinfo.gi")
         );
-        assert_eq!(shaurmeaw_gi(), include_str!("../assets/shaurmeaw_preset.gi"));
         assert_eq!(
-            performance_fps_gi(),
+            shaurmeaw_gi().as_str(),
+            include_str!("../assets/shaurmeaw_preset.gi")
+        );
+        assert_eq!(
+            performance_fps_gi().as_str(),
             include_str!("../assets/performance_fps_preset.gi")
         );
-        assert_eq!(ultra_fps_gi(), include_str!("../assets/ultra_fps_preset.gi"));
         assert_eq!(
-            shaurmeaw_autoexec(),
+            ultra_fps_gi().as_str(),
+            include_str!("../assets/ultra_fps_preset.gi")
+        );
+        assert_eq!(
+            shaurmeaw_autoexec().as_str(),
             include_str!("../assets/shaurmeaw_autoexec.cfg")
         );
-        assert_eq!(shaurmeaw_video(), include_str!("../assets/shaurmeaw_video.txt"));
         assert_eq!(
-            valve_video(),
+            shaurmeaw_video().as_str(),
+            include_str!("../assets/shaurmeaw_video.txt")
+        );
+        assert_eq!(
+            valve_video().as_str(),
             include_str!("../assets/valve_official_video.txt")
         );
     }

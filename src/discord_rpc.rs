@@ -20,8 +20,28 @@ pub const HERO_COUNT: usize = 44;
 /// Официальный Discord Application ID игры Deadlock (работает без ручной регистрации в Developer Portal).
 pub const DEFAULT_DISCORD_APP_ID: &str = "1276737795012165766";
 
+/// Заголовок карточки «Играет в …» в Discord Rich Presence по умолчанию (вместо Deadlock).
+pub const DEFAULT_ACTIVITY_NAME: &str = "ShaurLock";
+
+/// Возвращает валидное название игры для Discord IPC (`2..=128` символов, по умолчанию `ShaurLock`).
+pub fn effective_activity_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = if trimmed.chars().count() >= 2 {
+        trimmed
+    } else {
+        DEFAULT_ACTIVITY_NAME
+    };
+    if base.chars().count() > 128 {
+        let mut clipped: String = base.chars().take(127).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        base.to_owned()
+    }
+}
+
 const HERO_ICON_BASE_URL: &str =
-    "https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes";
+    "https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes";
 
 /// Полный актуальный ростер из 44 героев Deadlock (конец 2026 года, включая *City Never Sleeps*).
 #[cfg(test)]
@@ -91,19 +111,19 @@ pub fn resolve_hero_name(raw: &str) -> Option<&'static str> {
 
     match id.as_str() {
         // Базовые и 2025 (32)
-        "abrams" | "atlas" | "bull" => Some("Abrams"),
+        "abrams" | "atlas" | "atlas_detective" | "bull" => Some("Abrams"),
         "bebop" => Some("Bebop"),
         "billy" | "punkgoat" => Some("Billy"),
         "calico" | "nano" => Some("Calico"),
         "doorman" | "the_doorman" => Some("The Doorman"),
         "drifter" => Some("Drifter"),
-        "dynamo" | "sumo" => Some("Dynamo"),
+        "dynamo" | "prof_dynamo" | "sumo" => Some("Dynamo"),
         "grey_talon" | "greytalon" | "orion" | "archer" => Some("Grey Talon"),
         "haze" => Some("Haze"),
         "holliday" | "astro" => Some("Holliday"),
         "inferno" | "infernus" => Some("Infernus"),
         "ivy" | "tengu" => Some("Ivy"),
-        "kelvin" => Some("Kelvin"),
+        "kelvin" | "kelvin_explorer" => Some("Kelvin"),
         "lady_geist" | "geist" | "ghost" | "spectre" => Some("Lady Geist"),
         "lash" => Some("Lash"),
         "mcginnis" | "forge" | "engineer" => Some("McGinnis"),
@@ -113,12 +133,12 @@ pub fn resolve_hero_name(raw: &str) -> Option<&'static str> {
         "paige" | "bookworm" => Some("Paige"),
         "paradox" | "chrono" => Some("Paradox"),
         "pocket" | "synth" => Some("Pocket"),
-        "seven" | "gigawatt" => Some("Seven"),
+        "seven" | "gigawatt" | "gigawatt_prisoner" => Some("Seven"),
         "shiv" => Some("Shiv"),
         "sinclair" | "magician" => Some("Sinclair"),
         "victor" | "frank" => Some("Victor"),
         "vindicta" | "hornet" => Some("Vindicta"),
-        "viscous" => Some("Viscous"),
+        "viscous" | "goo" => Some("Viscous"),
         "vyper" | "viper" | "kali" => Some("Vyper"),
         "warden" => Some("Warden"),
         "wraith" => Some("Wraith"),
@@ -211,6 +231,7 @@ pub enum GameMode {
     RankedMatch,
     StandardMatch,
     StreetBrawl,
+    InGameNoLog,
 }
 
 impl GameMode {
@@ -223,6 +244,7 @@ impl GameMode {
             GameMode::RankedMatch => "Ranked • The Cursed Apple",
             GameMode::StandardMatch => "The Cursed Apple",
             GameMode::StreetBrawl => "Street Brawl",
+            GameMode::InGameNoLog => "В игре",
         }
     }
 
@@ -233,6 +255,7 @@ impl GameMode {
                 | GameMode::RankedMatch
                 | GameMode::StandardMatch
                 | GameMode::StreetBrawl
+                | GameMode::InGameNoLog
         )
     }
 }
@@ -307,17 +330,23 @@ const NOISE_PATTERNS: [&str; 17] = [
     "respawned",
 ];
 
-const HERO_PICK_MARKERS: [&str; 10] = [
+const HERO_PICK_MARKERS: [&str; 16] = [
     "selecthero",
     "selected hero",
     "local player hero",
     "hero_name=",
     "switch_hero",
     "change_hero",
+    "changehero",
+    "switchhero",
     "loaded local hero",
     "[heroselect]",
     "citadel_hero_select",
+    "citadel_hero_demo_hero_spawn",
+    "citadel_hideout_hero",
     "picked hero",
+    "playing as hero",
+    "local hero",
 ];
 
 const RANKED_MARKERS: [&str; 7] = [
@@ -406,10 +435,7 @@ fn extract_server_loaded_hero(lower_line: &str, bot_ids: &[u32]) -> Option<&'sta
     resolve_hero_name(token)
 }
 
-fn extract_camera_pose_hero(lower_line: &str) -> Option<&'static str> {
-    if !lower_line.contains("vmdl camera pose success!") {
-        return None;
-    }
+fn extract_hero_from_model_path(lower_line: &str) -> Option<&'static str> {
     for marker in [
         "models/heroes_wip/",
         "models/heroes_staging/",
@@ -424,6 +450,21 @@ fn extract_camera_pose_hero(lower_line: &str) -> Option<&'static str> {
             if let Some(hero) = resolve_hero_name(seg) {
                 return Some(hero);
             }
+            for suf in [
+                "_v2",
+                "_v3",
+                "_v4",
+                "_wip",
+                "_staging",
+                "_prisoner",
+                "_rebuild",
+            ] {
+                if let Some(stripped) = seg.strip_suffix(suf) {
+                    if let Some(hero) = resolve_hero_name(stripped) {
+                        return Some(hero);
+                    }
+                }
+            }
             if let Some(prefix) = seg.split('_').next() {
                 if let Some(hero) = resolve_hero_name(prefix) {
                     return Some(hero);
@@ -432,6 +473,20 @@ fn extract_camera_pose_hero(lower_line: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn extract_camera_pose_hero(lower_line: &str) -> Option<&'static str> {
+    if !lower_line.contains("vmdl camera pose success!") {
+        return None;
+    }
+    extract_hero_from_model_path(lower_line)
+}
+
+fn extract_player_entity_model_hero(lower_line: &str) -> Option<&'static str> {
+    if !lower_line.contains("for entity \"player\"") {
+        return None;
+    }
+    extract_hero_from_model_path(lower_line)
 }
 
 fn extract_signon_player_name(line: &str) -> Option<String> {
@@ -479,6 +534,19 @@ pub fn parse_console_line(state: &mut ConsoleState, line: &str, now_unix: u64) {
         state.player_name = Some(name);
     }
 
+    if lower.contains("shutdownsource2logging")
+        || lower.contains("source2shutdown")
+        || lower.contains("host activate: quitting")
+    {
+        state.mode = GameMode::MainMenu;
+        state.hero = None;
+        state.started_at = None;
+        state.ranked_hint = false;
+        state.current_map.clear();
+        state.bot_entity_ids.clear();
+        return;
+    }
+
     if NOISE_PATTERNS.iter().any(|p| lower.contains(p)) {
         return;
     }
@@ -491,10 +559,17 @@ pub fn parse_console_line(state: &mut ConsoleState, line: &str, now_unix: u64) {
     }
 
     if let Some(map_name) = extract_map_name(line) {
-        state.bot_entity_ids.clear();
+        let is_same_map = state.current_map == map_name;
+        let is_explicit_new_load =
+            lower.contains("loading map \"") || lower.contains("spawn server: ");
+        if !is_same_map || is_explicit_new_load {
+            state.bot_entity_ids.clear();
+        }
         state.current_map = map_name.clone();
         if let Some(mode) = mode_for_map(&map_name, state.ranked_hint) {
-            if matches!(mode, GameMode::MainMenu | GameMode::Hideout) {
+            if (!is_same_map || is_explicit_new_load)
+                && matches!(mode, GameMode::MainMenu | GameMode::Hideout)
+            {
                 state.ranked_hint = false;
                 state.hero = None;
             }
@@ -530,6 +605,7 @@ pub fn parse_console_line(state: &mut ConsoleState, line: &str, now_unix: u64) {
     if let Some(hero) = extract_player_hero(&lower)
         .or_else(|| extract_server_loaded_hero(&lower, &state.bot_entity_ids))
         .or_else(|| extract_camera_pose_hero(&lower))
+        .or_else(|| extract_player_entity_model_hero(&lower))
     {
         state.hero = Some(hero);
     }
@@ -552,7 +628,10 @@ pub fn build_activity_json_with_preset(
     steam_name: Option<&str>,
     active_preset: Option<&str>,
 ) -> serde_json::Value {
+    let act_name = effective_activity_name(&cfg.activity_name);
     let mut obj = serde_json::json!({
+        "name": act_name,
+        "status_display_type": 0,
         "details": console.mode.label(),
         "type": 0,
     });
@@ -669,6 +748,15 @@ pub fn build_activity_json_with_preset(
     obj
 }
 
+fn strip_custom_name_fields(act: &serde_json::Value) -> serde_json::Value {
+    let mut stripped = act.clone();
+    if let Some(map) = stripped.as_object_mut() {
+        map.remove("name");
+        map.remove("status_display_type");
+    }
+    stripped
+}
+
 /// Кодирует фрейм протокола Discord Named Pipe IPC (little-endian opcode + length + JSON).
 pub fn encode_ipc_frame(opcode: u32, payload: &str) -> Vec<u8> {
     let bytes = payload.as_bytes();
@@ -759,6 +847,7 @@ pub struct RpcSnapshot {
     pub hero: Option<String>,
     pub mode_label: String,
     pub last_error: Option<String>,
+    pub missing_condebug: bool,
 }
 
 impl Default for RpcSnapshot {
@@ -770,14 +859,63 @@ impl Default for RpcSnapshot {
             hero: None,
             mode_label: GameMode::MainMenu.label().to_owned(),
             last_error: None,
+            missing_condebug: false,
         }
     }
 }
 
+pub(crate) fn is_console_log_fresh(mtime: std::time::SystemTime, proc_start: std::time::SystemTime) -> bool {
+    mtime >= proc_start
+}
+
+fn read_exact_interruptible_with<FWait, FRead>(
+    dst: &mut [u8],
+    timeout_ms: u64,
+    shutdown: &AtomicBool,
+    mut wait_avail: FWait,
+    mut read_some: FRead,
+    eof_msg: &str,
+    read_err_prefix: &str,
+) -> Result<(), String>
+where
+    FWait: FnMut(u64) -> Result<usize, String>,
+    FRead: FnMut(&mut [u8]) -> std::io::Result<usize>,
+{
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut offset = 0usize;
+    while offset < dst.len() {
+        if shutdown.load(Ordering::Acquire) {
+            return Err("Остановка Discord RPC при выходе".into());
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let avail = wait_avail(rem_ms)?;
+        if avail == 0 {
+            return Err("Таймаут ожидания ответа Discord IPC".into());
+        }
+        let chunk_len = (dst.len() - offset).min(avail);
+        match read_some(&mut dst[offset..offset + chunk_len]) {
+            Ok(0) => return Err(eof_msg.to_owned()),
+            Ok(n) => offset += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{read_err_prefix}: {e}")),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
-fn wait_pipe_readable(pipe: &File, timeout_ms: u64, shutdown: &AtomicBool) -> Result<(), String> {
+fn wait_pipe_readable(
+    raw_handle: usize,
+    timeout_ms: u64,
+    shutdown: &AtomicBool,
+) -> Result<usize, String> {
     use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -792,7 +930,7 @@ fn wait_pipe_readable(pipe: &File, timeout_ms: u64, shutdown: &AtomicBool) -> Re
     }
 
     let start = Instant::now();
-    let handle = pipe.as_raw_handle();
+    let handle = raw_handle as *mut c_void;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Err("Остановка Discord RPC при выходе".into());
@@ -812,26 +950,53 @@ fn wait_pipe_readable(pipe: &File, timeout_ms: u64, shutdown: &AtomicBool) -> Re
             return Err("Канал Discord IPC закрыт".into());
         }
         if avail > 0 {
-            return Ok(());
+            return Ok(avail as usize);
         }
-        if start.elapsed() >= Duration::from_millis(timeout_ms) {
+        let elapsed = start.elapsed();
+        let limit = Duration::from_millis(timeout_ms);
+        if elapsed >= limit {
             return Err("Таймаут ожидания ответа Discord IPC".into());
         }
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(35).min(limit - elapsed));
     }
 }
 
 #[cfg(not(windows))]
-fn wait_pipe_readable(_pipe: &File, _timeout_ms: u64, shutdown: &AtomicBool) -> Result<(), String> {
+fn wait_pipe_readable(_raw_handle: usize, _timeout_ms: u64, shutdown: &AtomicBool) -> Result<usize, String> {
     if shutdown.load(Ordering::Acquire) {
         return Err("Остановка Discord RPC при выходе".into());
     }
-    Ok(())
+    Ok(usize::MAX)
+}
+
+fn read_exact_interruptible(
+    pipe: &mut File,
+    dst: &mut [u8],
+    timeout_ms: u64,
+    shutdown: &AtomicBool,
+    eof_msg: &str,
+    read_err_prefix: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    let raw_handle = std::os::windows::io::AsRawHandle::as_raw_handle(pipe) as usize;
+    #[cfg(not(windows))]
+    let raw_handle = 0usize;
+
+    read_exact_interruptible_with(
+        dst,
+        timeout_ms,
+        shutdown,
+        |rem_ms| wait_pipe_readable(raw_handle, rem_ms, shutdown),
+        |buf| pipe.read(buf),
+        eof_msg,
+        read_err_prefix,
+    )
 }
 
 struct DiscordIpcClient {
     pipe: File,
     nonce: u64,
+    supports_custom_name: bool,
 }
 
 impl DiscordIpcClient {
@@ -857,7 +1022,13 @@ impl DiscordIpcClient {
             match Self::read_frame(&mut pipe, shutdown)
                 .and_then(|(op, body)| parse_ipc_response(op, &body))
             {
-                Ok(()) => return Ok(Self { pipe, nonce: 1 }),
+                Ok(()) => {
+                    return Ok(Self {
+                        pipe,
+                        nonce: 1,
+                        supports_custom_name: true,
+                    })
+                }
                 Err(e) => {
                     last_err = Some(e);
                 }
@@ -868,32 +1039,40 @@ impl DiscordIpcClient {
     }
 
     fn read_frame(pipe: &mut File, shutdown: &AtomicBool) -> Result<(u32, String), String> {
-        wait_pipe_readable(pipe, 3_000, shutdown)?;
         let mut hdr = [0u8; 8];
-        pipe.read_exact(&mut hdr)
-            .map_err(|e| format!("Ошибка чтения заголовка Discord IPC: {e}"))?;
+        read_exact_interruptible(
+            pipe,
+            &mut hdr,
+            3_000,
+            shutdown,
+            "Неожиданный конец заголовка Discord IPC",
+            "Ошибка чтения заголовка Discord IPC",
+        )?;
         let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         if len > 65_536 {
             return Err("Слишком большой ответ Discord IPC".into());
         }
-        if len > 0 {
-            wait_pipe_readable(pipe, 3_000, shutdown)?;
-        }
         let mut buf = vec![0u8; len];
-        pipe.read_exact(&mut buf)
-            .map_err(|e| format!("Ошибка чтения тела Discord IPC: {e}"))?;
+        read_exact_interruptible(
+            pipe,
+            &mut buf,
+            3_000,
+            shutdown,
+            "Неожиданный конец тела Discord IPC",
+            "Ошибка чтения тела Discord IPC",
+        )?;
         Ok((op, String::from_utf8_lossy(&buf).into_owned()))
     }
 
-    fn send_activity(
+    fn send_raw_activity(
         &mut self,
         pid: u32,
         activity: Option<&serde_json::Value>,
         shutdown: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<(), (u32, String)> {
         if shutdown.load(Ordering::Acquire) {
-            return Err("Остановка Discord RPC при выходе".into());
+            return Err((0, "Остановка Discord RPC при выходе".into()));
         }
         self.nonce = self.nonce.wrapping_add(1);
         let args = match activity {
@@ -909,10 +1088,40 @@ impl DiscordIpcClient {
 
         self.pipe
             .write_all(&encode_ipc_frame(1, &frame_json))
-            .map_err(|e| format!("Ошибка записи в Discord IPC: {e}"))?;
-        let (op, body) = Self::read_frame(&mut self.pipe, shutdown)?;
-        parse_ipc_response(op, &body)?;
-        Ok(())
+            .map_err(|e| (0, format!("Ошибка записи в Discord IPC: {e}")))?;
+        let (op, body) = Self::read_frame(&mut self.pipe, shutdown).map_err(|e| (0, e))?;
+        parse_ipc_response(op, &body).map_err(|e| (op, e))
+    }
+
+    fn send_activity(
+        &mut self,
+        pid: u32,
+        activity: Option<&serde_json::Value>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), String> {
+        let Some(act) = activity else {
+            return self
+                .send_raw_activity(pid, None, shutdown)
+                .map_err(|(_, e)| e);
+        };
+
+        if self.supports_custom_name {
+            match self.send_raw_activity(pid, Some(act), shutdown) {
+                Ok(()) => return Ok(()),
+                Err((1, _)) if act.get("name").is_some() => {
+                    self.supports_custom_name = false;
+                    let fallback = strip_custom_name_fields(act);
+                    return self
+                        .send_raw_activity(pid, Some(&fallback), shutdown)
+                        .map_err(|(_, e)| e);
+                }
+                Err((_, e)) => return Err(e),
+            }
+        }
+
+        let fallback = strip_custom_name_fields(act);
+        self.send_raw_activity(pid, Some(&fallback), shutdown)
+            .map_err(|(_, e)| e)
     }
 }
 
@@ -923,6 +1132,7 @@ struct RpcShared {
     game_path: String,
     active_preset: String,
     game_running: bool,
+    game_pid: Option<u32>,
     revision: u64,
     force_reconnect: bool,
     shutdown: bool,
@@ -943,6 +1153,85 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> Option<(SystemTime, u64)> {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    struct ProcHandle(*mut c_void);
+
+    impl Drop for ProcHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    if pid == 0 {
+        return None;
+    }
+
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let handle = ProcHandle(raw);
+
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.0,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let ticks_100ns = (u64::from(creation.high) << 32) | u64::from(creation.low);
+    let unix_100ns = ticks_100ns.checked_sub(WINDOWS_TO_UNIX_100NS)?;
+    let secs = unix_100ns / 10_000_000;
+    let nanos = ((unix_100ns % 10_000_000) * 100) as u32;
+    let st = UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?;
+    Some((st, secs))
+}
+
+#[cfg(not(windows))]
+fn process_start_time(_pid: u32) -> Option<(SystemTime, u64)> {
+    None
 }
 
 /// Читает новые строки `console.log` с `offset`, переиспользуя переданные буферы без лишних аллокаций.
@@ -1056,6 +1345,7 @@ impl DiscordRpcService {
             game_path: initial.game_path.clone(),
             active_preset: initial.gameinfo.active_preset.clone(),
             game_running: game_running_shared.load(Ordering::Acquire),
+            game_pid: None,
             revision: 1,
             force_reconnect: false,
             shutdown: false,
@@ -1071,6 +1361,7 @@ impl DiscordRpcService {
             hero: None,
             mode_label: GameMode::MainMenu.label().to_owned(),
             last_error: None,
+            missing_condebug: false,
         };
         let snapshot = Arc::new(Mutex::new(initial_snap));
         let snap_rev = Arc::new(AtomicU64::new(1));
@@ -1087,6 +1378,7 @@ impl DiscordRpcService {
 
         let worker = std::thread::Builder::new()
             .name("shaurmeaw-discord".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let mut console = ConsoleState::default();
                 let mut log_offset = 0u64;
@@ -1104,6 +1396,7 @@ impl DiscordRpcService {
                 let mut last_connect_attempt = 0u64;
                 let mut last_client_id = String::new();
                 let mut last_ipc_err: Option<String> = None;
+                let mut cached_proc_start: Option<(u32, SystemTime, u64)> = None;
                 let ipc_pid = std::process::id();
 
                 loop {
@@ -1138,6 +1431,7 @@ impl DiscordRpcService {
                                 hero: None,
                                 mode_label: GameMode::MainMenu.label().to_owned(),
                                 last_error: None,
+                                missing_condebug: false,
                             };
                             drop(idle_activity);
                             if let Ok(mut sg) = snap_bg.lock() {
@@ -1167,6 +1461,7 @@ impl DiscordRpcService {
                             last_steam_check = 0;
                             last_connect_attempt = 0;
                             last_ipc_err = None;
+                            cached_proc_start = None;
                             (true, copy, 0)
                         } else {
                             let copy = guard.clone();
@@ -1196,18 +1491,64 @@ impl DiscordRpcService {
                         last_steam_check = now.max(1);
                     }
 
+                    if let Some(pid) = state_copy.game_pid.filter(|&p| p != 0) {
+                        if cached_proc_start.as_ref().is_none_or(|(p, _, _)| *p != pid) {
+                            cached_proc_start =
+                                process_start_time(pid).map(|(st, secs)| (pid, st, secs));
+                        }
+                    } else {
+                        cached_proc_start = None;
+                    }
+
                     let clog = Path::new(&state_copy.game_path)
                         .join("game")
                         .join("citadel")
                         .join("console.log");
-                    let parsed_new = read_console_tail_or_append(
-                        &clog,
-                        &mut log_offset,
-                        &mut console,
-                        &mut read_buf,
-                        &mut text_buf,
-                        now,
-                    );
+                    let (parsed_new, missing_condebug) =
+                        if let Some((_, proc_start, proc_unix)) = cached_proc_start {
+                            let log_fresh = fs::metadata(&clog)
+                                .and_then(|m| m.modified())
+                                .is_ok_and(|mtime| is_console_log_fresh(mtime, proc_start));
+                            if !log_fresh {
+                                let fallback = ConsoleState {
+                                    mode: GameMode::InGameNoLog,
+                                    started_at: Some(proc_unix),
+                                    ..Default::default()
+                                };
+                                let changed = console != fallback;
+                                if changed {
+                                    console = fallback;
+                                    log_offset = 0;
+                                }
+                                let warn = state_copy.cfg.show_hero
+                                    && now.saturating_sub(proc_unix) >= 10;
+                                (changed, warn)
+                            } else {
+                                if console.mode == GameMode::InGameNoLog {
+                                    console = ConsoleState::default();
+                                    log_offset = 0;
+                                }
+                                let changed = read_console_tail_or_append(
+                                    &clog,
+                                    &mut log_offset,
+                                    &mut console,
+                                    &mut read_buf,
+                                    &mut text_buf,
+                                    now,
+                                );
+                                (changed, false)
+                            }
+                        } else {
+                            let changed = read_console_tail_or_append(
+                                &clog,
+                                &mut log_offset,
+                                &mut console,
+                                &mut read_buf,
+                                &mut text_buf,
+                                now,
+                            );
+                            (changed, false)
+                        };
 
                     // Пересчитываем JSON только при изменении состояния консоли, конфига или имени игрока
                     let need_rebuild = cached_activity.is_none()
@@ -1327,6 +1668,7 @@ impl DiscordRpcService {
                         hero: console.hero.map(str::to_owned),
                         mode_label: console.mode.label().to_owned(),
                         last_error,
+                        missing_condebug,
                     };
                     if let Ok(mut sg) = snap_bg.lock() {
                         if *sg != new_snap {
@@ -1349,8 +1691,8 @@ impl DiscordRpcService {
                         .unwrap_or(false);
                     if still_active {
                         // Не используем DirChangeHandle на папку с console.log: игра пишет в него
-                        // десятки-сотни строк в секунду; редкий опрос 2.5с / 8с исключает шторм пробуждений.
-                        let sleep_ms: u32 = if client.is_some() { 2500 } else { 8000 };
+                        // десятки-сотни строк в секунду; редкий опрос 1.2с / 8с исключает шторм пробуждений.
+                        let sleep_ms: u32 = if client.is_some() { 1200 } else { 8000 };
                         if let Some(ref ev) = wake_bg {
                             let _ = wait_event_or_dirs(ev, &[], sleep_ms);
                         } else {
@@ -1375,13 +1717,14 @@ impl DiscordRpcService {
         self.wake.as_ref().map(Arc::clone)
     }
 
-    pub fn sync(&self, settings: &Settings, game_running: bool, _game_pid: Option<u32>) {
+    pub fn sync(&self, settings: &Settings, game_running: bool, game_pid: Option<u32>) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.cfg = settings.discord_rpc.clone();
             guard.steam_path.clone_from(&settings.steam_path);
             guard.game_path.clone_from(&settings.game_path);
             guard.active_preset.clone_from(&settings.gameinfo.active_preset);
             guard.game_running = game_running;
+            guard.game_pid = game_pid;
             guard.revision = guard.revision.wrapping_add(1);
         }
         if let Some(ref w) = self.wake {
@@ -1538,13 +1881,26 @@ mod tests {
             );
         }
 
+        let heroes_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("heroes");
         for hero in ALL_HEROES {
             let url = hero_icon_url(hero).expect("должен быть URL иконки для каждого из 44 героев");
             assert!(
-                url.starts_with("https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/"),
+                url.starts_with("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/"),
                 "{hero}: {url}"
             );
             assert!(url.ends_with("_sm.png"), "{hero}: {url}");
+            assert!(url.len() <= 256, "{hero}: превышен лимит Discord URL 256 байт");
+            let file_name = url.rsplit('/').next().expect("имя файла иконки");
+            let png_path = heroes_dir.join(file_name);
+            let bytes = fs::read(&png_path)
+                .unwrap_or_else(|e| panic!("Отсутствует файл иконки {}: {e}", png_path.display()));
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "Невалидный PNG-заголовок: {}",
+                png_path.display()
+            );
         }
     }
 
@@ -1679,32 +2035,40 @@ mod tests {
 
     #[test]
     fn test_build_activity_assets_combinations() {
-        let mut st = ConsoleState::default();
-        st.mode = GameMode::StandardMatch;
-        st.hero = Some("Silver");
-        st.started_at = Some(1_795_200_100);
+        let st = ConsoleState {
+            mode: GameMode::StandardMatch,
+            hero: Some("Silver"),
+            started_at: Some(1_795_200_100),
+            ..Default::default()
+        };
 
         // 1. Без app_icon_url, с героем и ником Steam -> "Silver • ShaurMeaw"
         let cfg_hero_only = DiscordRpcConfig::default();
         let a1 = build_activity_json(&st, &cfg_hero_only, Some("ShaurMeaw"));
+        assert_eq!(a1["name"].as_str(), Some("ShaurLock"));
+        assert_eq!(a1["status_display_type"].as_u64(), Some(0));
         assert_eq!(a1["details"].as_str(), Some("The Cursed Apple"));
         assert_eq!(a1["state"].as_str(), Some("Silver • ShaurMeaw"));
         assert_eq!(
             a1["assets"]["large_image"].as_str(),
-            Some("https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
         );
         assert_eq!(a1["assets"]["large_text"].as_str(), Some("Silver"));
         assert!(a1["assets"].get("small_image").is_none());
 
         // 1б. С отключенным show_steam_name -> только герой
-        let mut cfg_no_nick = DiscordRpcConfig::default();
-        cfg_no_nick.show_steam_name = false;
+        let cfg_no_nick = DiscordRpcConfig {
+            show_steam_name: false,
+            ..Default::default()
+        };
         let a1_no_nick = build_activity_json(&st, &cfg_no_nick, Some("ShaurMeaw"));
         assert_eq!(a1_no_nick["state"].as_str(), Some("Silver"));
 
         // 2. С app_icon_url и hero_as_large_icon=false -> app крупно, персонаж в углу
-        let mut cfg_app_first = DiscordRpcConfig::default();
-        cfg_app_first.app_icon_url = "https://example.com/shaurmeaw.png".into();
+        let mut cfg_app_first = DiscordRpcConfig {
+            app_icon_url: "https://example.com/shaurmeaw.png".into(),
+            ..Default::default()
+        };
         let a2 = build_activity_json(&st, &cfg_app_first, Some("ShaurMeaw"));
         assert_eq!(
             a2["assets"]["large_image"].as_str(),
@@ -1713,7 +2077,7 @@ mod tests {
         assert_eq!(a2["assets"]["large_text"].as_str(), Some("ShaurMeaw"));
         assert_eq!(
             a2["assets"]["small_image"].as_str(),
-            Some("https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
         );
         assert_eq!(a2["assets"]["small_text"].as_str(), Some("Silver"));
 
@@ -1722,7 +2086,7 @@ mod tests {
         let a3 = build_activity_json(&st, &cfg_app_first, Some("ShaurMeaw"));
         assert_eq!(
             a3["assets"]["large_image"].as_str(),
-            Some("https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/werewolf_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/werewolf_sm.png")
         );
         assert_eq!(
             a3["assets"]["small_image"].as_str(),
@@ -1730,10 +2094,14 @@ mod tests {
         );
 
         // 4. Локальный путь C:\icon.png без героя: с ником -> state = ник, без ника -> state отсутствует
-        let mut st_no_hero = ConsoleState::default();
-        st_no_hero.mode = GameMode::Hideout;
-        let mut cfg_local = DiscordRpcConfig::default();
-        cfg_local.app_icon_url = r"C:\icon.png".into();
+        let st_no_hero = ConsoleState {
+            mode: GameMode::Hideout,
+            ..Default::default()
+        };
+        let cfg_local = DiscordRpcConfig {
+            app_icon_url: r"C:\icon.png".into(),
+            ..Default::default()
+        };
         let a4_nick = build_activity_json(&st_no_hero, &cfg_local, Some("ShaurMeaw"));
         assert_eq!(a4_nick["details"].as_str(), Some("Hideout"));
         assert_eq!(a4_nick["state"].as_str(), Some("ShaurMeaw"));
@@ -1747,16 +2115,20 @@ mod tests {
 
     #[test]
     fn test_ipc_frame_encoding_and_activity_json() {
-        let mut st = ConsoleState::default();
-        st.mode = GameMode::RankedMatch;
-        st.hero = Some("Rat King");
-        st.started_at = Some(1_795_200_000);
+        let st = ConsoleState {
+            mode: GameMode::RankedMatch,
+            hero: Some("Rat King"),
+            started_at: Some(1_795_200_000),
+            ..Default::default()
+        };
 
         let cfg = DiscordRpcConfig::default();
         let activity = build_activity_json(&st, &cfg, Some("ShaurMeaw"));
+        assert_eq!(activity["name"].as_str(), Some("ShaurLock"));
+        assert_eq!(activity["status_display_type"].as_u64(), Some(0));
         assert_eq!(
             activity["assets"]["large_image"].as_str(),
-            Some("https://assets-bucket.deadlock-api.com/assets-api-res/images/heroes/ratking_sm.png")
+            Some("https://raw.githubusercontent.com/yakyzzaa-bot/shaurmeaw-deadlock-launcher/main/assets/heroes/ratking_sm.png")
         );
         assert_eq!(activity["assets"]["large_text"].as_str(), Some("Rat King"));
         assert_eq!(activity["type"].as_u64(), Some(0));
@@ -1945,12 +2317,16 @@ mod tests {
 
     #[test]
     fn test_build_activity_with_preset_option() {
-        let mut st = ConsoleState::default();
-        st.mode = GameMode::StandardMatch;
-        st.hero = Some("Haze");
+        let st = ConsoleState {
+            mode: GameMode::StandardMatch,
+            hero: Some("Haze"),
+            ..Default::default()
+        };
 
-        let mut cfg = DiscordRpcConfig::default();
-        cfg.show_preset = true;
+        let cfg = DiscordRpcConfig {
+            show_preset: true,
+            ..Default::default()
+        };
         let with_hero =
             build_activity_json_with_preset(&st, &cfg, Some("Player"), Some("Мой конфиг"));
         assert_eq!(
@@ -1959,10 +2335,12 @@ mod tests {
         );
 
         let no_hero = ConsoleState::default();
-        let mut cfg_preset_only = DiscordRpcConfig::default();
-        cfg_preset_only.show_hero = false;
-        cfg_preset_only.show_steam_name = false;
-        cfg_preset_only.show_preset = true;
+        let mut cfg_preset_only = DiscordRpcConfig {
+            show_hero: false,
+            show_steam_name: false,
+            show_preset: true,
+            ..Default::default()
+        };
         let preset_only =
             build_activity_json_with_preset(&no_hero, &cfg_preset_only, None, Some("Турнир"));
         assert_eq!(preset_only["state"].as_str(), Some("Пресет: Турнир"));
@@ -1971,5 +2349,154 @@ mod tests {
         let hidden =
             build_activity_json_with_preset(&no_hero, &cfg_preset_only, None, Some("Турнир"));
         assert!(hidden.get("state").is_none());
+    }
+
+    #[test]
+    fn test_effective_activity_name_and_strip_fallback() {
+        assert_eq!(effective_activity_name(""), "ShaurLock");
+        assert_eq!(effective_activity_name("   "), "ShaurLock");
+        assert_eq!(effective_activity_name("a"), "ShaurLock");
+        assert_eq!(effective_activity_name("  ShaurLock  "), "ShaurLock");
+        assert_eq!(effective_activity_name("Deadlock Custom"), "Deadlock Custom");
+
+        let long_name = "X".repeat(140);
+        let clipped = effective_activity_name(&long_name);
+        assert_eq!(clipped.chars().count(), 128);
+        assert!(clipped.ends_with('…'));
+
+        let st = ConsoleState::default();
+        let cfg = DiscordRpcConfig::default();
+        let full = build_activity_json(&st, &cfg, None);
+        assert_eq!(full["name"].as_str(), Some("ShaurLock"));
+        assert_eq!(full["status_display_type"].as_u64(), Some(0));
+
+        let stripped = strip_custom_name_fields(&full);
+        assert!(stripped.get("name").is_none());
+        assert!(stripped.get("status_display_type").is_none());
+        assert_eq!(stripped["details"].as_str(), full["details"].as_str());
+    }
+
+    #[test]
+    fn test_hideout_build_6864_bot_preserve_hero_switch_and_shutdown_reset() {
+        let mut st = ConsoleState::default();
+
+        parse_console_line(&mut st, r#"11/24 02:56:19 Loading map "dl_hideout""#, 100);
+        parse_console_line(
+            &mut st,
+            "11/24 02:56:22 Created bot 298/hero_inferno/hero_inferno at location 11877.875",
+            101,
+        );
+        parse_console_line(
+            &mut st,
+            "11/24 02:56:22 Created bot 300/hero_gigawatt/hero_gigawatt at location 11685.875",
+            101,
+        );
+        // В Build 6864 Host activate приходит ПОСЛЕ спавна ботов и не должен очищать bot_entity_ids
+        parse_console_line(
+            &mut st,
+            "11/24 02:56:22 [HostStateManager] Host activate: Loading (dl_hideout)",
+            102,
+        );
+        parse_console_line(&mut st, "11/24 02:56:26 [Server] Loaded hero 303/hero_werewolf", 103);
+        parse_console_line(&mut st, "11/24 02:56:26 [Server] Loaded hero 298/hero_inferno", 103);
+        parse_console_line(&mut st, "11/24 02:56:26 [Server] Loaded hero 300/hero_atlas", 103);
+        assert_eq!(st.mode, GameMode::Hideout);
+        assert_eq!(st.hero, Some("Silver"));
+
+        // Переключение героя на новых именах моделей Build 6864
+        parse_console_line(
+            &mut st,
+            r#"VMDL Camera Pose Success! "models/heroes_wip/prof_dynamo/prof_dynamo.vmdl" has loaded camera poses"#,
+            110,
+        );
+        assert_eq!(st.hero, Some("Dynamo"));
+
+        parse_console_line(
+            &mut st,
+            r#"VMDL Camera Pose Success! "models/heroes_staging/grey_talon_v2/grey_talon_v2.vmdl" has loaded camera poses"#,
+            115,
+        );
+        assert_eq!(st.hero, Some("Grey Talon"));
+
+        parse_console_line(
+            &mut st,
+            r#"11/24 02:57:22 CGameParticleManager::SetParticleControlEnt: Unable to lookup attachment "m" on model "models/heroes_staging/haze/haze.vmdl" for entity "player""#,
+            120,
+        );
+        assert_eq!(st.hero, Some("Haze"));
+
+        // Сброс состояния при завершении Source 2
+        parse_console_line(&mut st, "11/24 02:57:32 ShutdownSource2Logging", 130);
+        assert_eq!(st.mode, GameMode::MainMenu);
+        assert_eq!(st.hero, None);
+        assert!(st.current_map.is_empty());
+        assert!(st.bot_entity_ids.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_process_start_time_current_process() {
+        let info = process_start_time(std::process::id());
+        assert!(info.is_some());
+    }
+
+    #[test]
+    fn test_console_log_fresh_rejects_stale_mtime_and_read_exact_interrupts_partial_frame() {
+        use std::sync::atomic::AtomicBool;
+        let proc_start = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let stale_3s_ago = proc_start - Duration::from_secs(3);
+        let at_start = proc_start;
+        let newer = proc_start + Duration::from_secs(1);
+
+        assert!(
+            !is_console_log_fresh(stale_3s_ago, proc_start),
+            "console.log от прошлой сессии (3с до старта процесса) не должен считаться свежим"
+        );
+        assert!(is_console_log_fresh(at_start, proc_start));
+        assert!(is_console_log_fresh(newer, proc_start));
+
+        // Имитируем неполный фрейм: пришло 3 байта из 8, затем shutdown = true.
+        let shutdown = AtomicBool::new(false);
+        let mut dst = [0u8; 8];
+        let mut chunk_lengths = Vec::new();
+        let res = read_exact_interruptible_with(
+            &mut dst,
+            3_000,
+            &shutdown,
+            |_rem_ms| {
+                if shutdown.load(Ordering::Acquire) {
+                    Err("shutdown".to_owned())
+                } else {
+                    Ok(3)
+                }
+            },
+            |buf| {
+                chunk_lengths.push(buf.len());
+                if buf.len() <= 3 {
+                    for b in buf.iter_mut() {
+                        *b = 0xAA;
+                    }
+                    // После первого неполного куска клиент запрашивает остановку.
+                    shutdown.store(true, Ordering::Release);
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "read_some вызван с размером больше доступного avail",
+                    ))
+                }
+            },
+            "EOF",
+            "Ошибка",
+        );
+        assert!(
+            res.is_err(),
+            "неполный фрейм при shutdown должен прерываться без блокировки"
+        );
+        assert_eq!(
+            chunk_lengths,
+            vec![3],
+            "read_some должен ограничиваться размером avail=3 и не читать больше буфера"
+        );
     }
 }

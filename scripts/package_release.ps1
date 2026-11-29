@@ -1,20 +1,27 @@
 ﻿param(
-    [string]$BinaryPath = "C:\DeadlockLauncher\target\release\ShaurMeaw.exe",
-    [string]$OutDir = "C:\DeadlockLauncher\release",
-    [string]$Version = "0.8.0",
+    [string]$BinaryPath = "",
+    [string]$OutDir = "",
+    [string]$Version = "1.0.1",
     [string]$CertPfx = "",
     [string]$CertPassword = "",
     [string]$CertThumbprint = "",
-    [string]$TimestampUrl = "http://timestamp.digicert.com"
+    [string]$TimestampUrl = "https://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+    $BinaryPath = Join-Path $repoRoot "target\release\ShaurMeaw.exe"
+}
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $repoRoot "dist"
+}
 
 if (-not (Test-Path $BinaryPath)) {
     throw "Не найден релизный бинарник: $BinaryPath"
 }
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
 $readmePath = Join-Path $repoRoot "README.md"
 
 $staging = Join-Path $OutDir "_staging_$Version"

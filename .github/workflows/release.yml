@@ -17,16 +17,63 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run clippy lint check
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Build release binary
-        run: cargo build --release
+        shell: pwsh
+        run: |
+          $flags = @(
+            "--remap-path-scope=all",
+            "--remap-path-prefix=.=/src",
+            "--remap-path-prefix=..=/workspace",
+            "--remap-path-prefix=target=/target"
+          )
+          if ($env:CARGO_TARGET_DIR) { $flags += "--remap-path-prefix=$($env:CARGO_TARGET_DIR)=/target" }
+          if ($env:USERPROFILE) { $flags += "--remap-path-prefix=$($env:USERPROFILE)=/user" }
+          if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$($env:CARGO_HOME)=/cargo" }
+          if ($env:RUSTUP_HOME) { $flags += "--remap-path-prefix=$($env:RUSTUP_HOME)=/rustup" }
+          if ("${{ github.workspace }}") {
+            $flags += "--remap-path-prefix=${{ github.workspace }}\target=/target"
+            $flags += "--remap-path-prefix=${{ github.workspace }}=/src"
+          }
+          $joined = ($flags -join " ")
+          if ($env:RUSTFLAGS) {
+            $env:RUSTFLAGS = "$($env:RUSTFLAGS) $joined"
+          } else {
+            $env:RUSTFLAGS = $joined
+          }
+          cargo build --release --locked
+          $vi = (Get-Item "target/release/ShaurMeaw.exe").VersionInfo
+          if ([string]::IsNullOrWhiteSpace($vi.ProductVersion)) {
+            throw "VERSIONINFO resource missing from ShaurMeaw.exe"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $exePath = "target/release/ShaurMeaw.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Release binary not found at $exePath"
+          }
+          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $outPath = Join-Path $PWD "target/release/SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($outPath, "$hash *ShaurMeaw.exe`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/*.exe
+          files: |
+            target/release/ShaurMeaw.exe
+            target/release/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

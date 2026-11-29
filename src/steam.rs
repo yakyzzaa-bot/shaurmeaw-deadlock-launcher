@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroize;
+
 /// Steam AppID игры Deadlock.
 pub const APP_ID: &str = "1422450";
 
@@ -243,31 +245,46 @@ pub fn game_exe(game: &Path) -> PathBuf {
 
 const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
 
-fn parse_vdf_line(line: &str) -> (Vec<String>, i32) {
-    let mut tokens = Vec::new();
-    let mut brace_delta: i32 = 0;
-    let mut in_quotes = false;
-    let mut escape = false;
-    let mut cur = String::new();
-    let mut prev_slash = false;
+#[derive(Default)]
+struct VdfLineState {
+    in_quotes: bool,
+    escape: bool,
+    cur: String,
+}
 
-    for ch in line.trim_start_matches('\u{FEFF}').chars() {
-        if in_quotes {
-            if escape {
+enum VdfEvent {
+    Atom(String),
+    OpenBrace,
+    CloseBrace(usize),
+}
+
+fn parse_vdf_line_events(line: &str, state: &mut VdfLineState) -> Vec<VdfEvent> {
+    let mut events = Vec::new();
+    let mut prev_slash = false;
+    let src = if !state.in_quotes {
+        line.trim_start_matches('\u{FEFF}')
+    } else {
+        line
+    };
+    let bom_offset = line.len() - src.len();
+
+    for (idx, ch) in src.char_indices() {
+        if state.in_quotes {
+            if state.escape {
                 match ch {
-                    'n' => cur.push('\n'),
-                    'r' => cur.push('\r'),
-                    't' => cur.push('\t'),
-                    _ => cur.push(ch),
+                    'n' => state.cur.push('\n'),
+                    'r' => state.cur.push('\r'),
+                    't' => state.cur.push('\t'),
+                    _ => state.cur.push(ch),
                 }
-                escape = false;
+                state.escape = false;
             } else if ch == '\\' {
-                escape = true;
+                state.escape = true;
             } else if ch == '"' {
-                in_quotes = false;
-                tokens.push(std::mem::take(&mut cur));
+                state.in_quotes = false;
+                events.push(VdfEvent::Atom(std::mem::take(&mut state.cur)));
             } else {
-                cur.push(ch);
+                state.cur.push(ch);
             }
         } else {
             if ch == '/' && prev_slash {
@@ -275,14 +292,33 @@ fn parse_vdf_line(line: &str) -> (Vec<String>, i32) {
             }
             prev_slash = ch == '/';
             match ch {
-                '"' => in_quotes = true,
-                '{' => brace_delta += 1,
-                '}' => brace_delta -= 1,
+                '"' => state.in_quotes = true,
+                '{' => events.push(VdfEvent::OpenBrace),
+                '}' => events.push(VdfEvent::CloseBrace(bom_offset + idx)),
                 _ => {}
             }
         }
     }
 
+    if state.in_quotes {
+        state.cur.push('\n');
+    }
+
+    events
+}
+
+fn parse_vdf_line(line: &str) -> (Vec<String>, i32) {
+    let mut state = VdfLineState::default();
+    let events = parse_vdf_line_events(line, &mut state);
+    let mut tokens = Vec::new();
+    let mut brace_delta = 0i32;
+    for ev in events {
+        match ev {
+            VdfEvent::Atom(s) => tokens.push(s),
+            VdfEvent::OpenBrace => brace_delta += 1,
+            VdfEvent::CloseBrace(_) => brace_delta -= 1,
+        }
+    }
     (tokens, brace_delta)
 }
 
@@ -438,23 +474,454 @@ pub fn current_persona_name(steam_dir: &Path) -> Option<String> {
             .join(uid.to_string())
             .join("config")
             .join("localconfig.vdf");
-        if let Ok(bytes) = std::fs::read(&localconfig) {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(nick) = parse_localconfig_persona(&text) {
-                return Some(nick);
+        if let Ok(mut bytes) = std::fs::read(&localconfig) {
+            let nick = {
+                let text = String::from_utf8_lossy(&bytes);
+                parse_localconfig_persona(&text)
+            };
+            bytes.zeroize();
+            if nick.is_some() {
+                return nick;
             }
         }
     }
 
     let loginusers = root.join("config").join("loginusers.vdf");
-    if let Ok(bytes) = std::fs::read(&loginusers) {
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(nick) = parse_loginusers_persona(&text, active_uid) {
-            return Some(nick);
+    if let Ok(mut bytes) = std::fs::read(&loginusers) {
+        let nick = {
+            let text = String::from_utf8_lossy(&bytes);
+            parse_loginusers_persona(&text, active_uid)
+        };
+        bytes.zeroize();
+        if nick.is_some() {
+            return nick;
         }
     }
 
     None
+}
+
+fn escape_vdf_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 8);
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_apps_deadlock_stack(stack: &[String]) -> bool {
+    let len = stack.len();
+    if len < 2 || stack[len - 1] != APP_ID || !stack[len - 2].eq_ignore_ascii_case("apps") {
+        return false;
+    }
+    // В полном `localconfig.vdf` секция с `LaunchOptions` всегда находится под `"Steam" -> "apps"`,
+    // в отличие от `"WebStorage" -> "apps"` или `"depots"`.
+    if stack
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("webstorage") || s.eq_ignore_ascii_case("depots"))
+    {
+        return false;
+    }
+    len == 2 || stack[len - 3].eq_ignore_ascii_case("steam")
+}
+
+fn split_launch_args_preserving_quotes(s: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if !in_quotes && b.is_ascii_whitespace() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        args.push(&s[start..i]);
+    }
+    args
+}
+
+fn is_condebug_arg(arg: &str) -> bool {
+    arg.eq_ignore_ascii_case("-condebug") || arg.eq_ignore_ascii_case("\"-condebug\"")
+}
+
+fn contains_condebug_flag(launch_options: &str) -> bool {
+    split_launch_args_preserving_quotes(launch_options)
+        .into_iter()
+        .any(is_condebug_arg)
+}
+
+enum DeadlockVdfAction {
+    AlreadyPresent { line_idx: usize, cur_val: String },
+    ReplaceLaunchOptions { line_idx: usize, cur_val: String },
+    InsertBeforeClose {
+        close_line_idx: usize,
+        close_brace_byte_idx: usize,
+    },
+    NotFound,
+}
+
+fn inspect_deadlock_vdf(text: &str) -> DeadlockVdfAction {
+    let mut stack: Vec<String> = Vec::new();
+    let mut pending_key: Option<String> = None;
+    let mut target_depth: Option<usize> = None;
+    let mut found_launch_opts: Option<(usize, String)> = None;
+    let mut line_state = VdfLineState::default();
+
+    for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let body = raw_line
+            .strip_suffix("\r\n")
+            .or_else(|| raw_line.strip_suffix('\n'))
+            .unwrap_or(raw_line);
+        let events = parse_vdf_line_events(body, &mut line_state);
+
+        for ev in events {
+            match ev {
+                VdfEvent::Atom(tok) => {
+                    if let Some(key) = pending_key.take() {
+                        if let Some(depth) = target_depth {
+                            if stack.len() == depth && key.eq_ignore_ascii_case("LaunchOptions") {
+                                if contains_condebug_flag(&tok) {
+                                    return DeadlockVdfAction::AlreadyPresent {
+                                        line_idx: idx,
+                                        cur_val: tok,
+                                    };
+                                }
+                                found_launch_opts = Some((idx, tok));
+                            }
+                        }
+                    } else {
+                        pending_key = Some(tok);
+                    }
+                }
+                VdfEvent::OpenBrace => {
+                    let section = pending_key.take().unwrap_or_default();
+                    stack.push(section);
+                    if target_depth.is_none() && is_apps_deadlock_stack(&stack) {
+                        target_depth = Some(stack.len());
+                    }
+                }
+                VdfEvent::CloseBrace(close_brace_byte_idx) => {
+                    pending_key = None;
+                    stack.pop();
+                    if let Some(depth) = target_depth {
+                        if stack.len() < depth {
+                            return match found_launch_opts {
+                                Some((line_idx, cur_val)) => {
+                                    DeadlockVdfAction::ReplaceLaunchOptions { line_idx, cur_val }
+                                }
+                                None => DeadlockVdfAction::InsertBeforeClose {
+                                    close_line_idx: idx,
+                                    close_brace_byte_idx,
+                                },
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match found_launch_opts {
+        Some((line_idx, cur_val)) => {
+            DeadlockVdfAction::ReplaceLaunchOptions { line_idx, cur_val }
+        }
+        None => DeadlockVdfAction::NotFound,
+    }
+}
+
+/// Проверяет, прописан ли уже `-condebug` в блоке `apps -> 1422450 -> LaunchOptions` файла `localconfig.vdf`.
+#[cfg(test)]
+pub fn has_deadlock_condebug_in_vdf(text: &str) -> bool {
+    matches!(
+        inspect_deadlock_vdf(text),
+        DeadlockVdfAction::AlreadyPresent { .. }
+    )
+}
+
+fn replace_quoted_launch_options_in_line(raw: &str, escaped_val: &str) -> Option<String> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut prev_slash = false;
+    let mut q_start = 0usize;
+    let mut tok_decoded = String::new();
+    let mut expect_key = true;
+    let mut after_launch_options_key = false;
+
+    for (idx, ch) in raw.char_indices() {
+        if in_quotes {
+            if escape {
+                match ch {
+                    'n' => tok_decoded.push('\n'),
+                    'r' => tok_decoded.push('\r'),
+                    't' => tok_decoded.push('\t'),
+                    _ => tok_decoded.push(ch),
+                }
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_quotes = false;
+                let span_end = idx + ch.len_utf8();
+                if expect_key {
+                    expect_key = false;
+                    after_launch_options_key = tok_decoded.eq_ignore_ascii_case("LaunchOptions");
+                } else if after_launch_options_key {
+                    let mut out = String::with_capacity(raw.len() + escaped_val.len());
+                    out.push_str(&raw[..q_start]);
+                    out.push('"');
+                    out.push_str(escaped_val);
+                    out.push('"');
+                    out.push_str(&raw[span_end..]);
+                    return Some(out);
+                } else {
+                    expect_key = true;
+                    after_launch_options_key = false;
+                }
+                tok_decoded.clear();
+            } else {
+                tok_decoded.push(ch);
+            }
+        } else {
+            if ch == '/' && prev_slash {
+                break;
+            }
+            prev_slash = ch == '/';
+            if ch == '"' {
+                in_quotes = true;
+                q_start = idx;
+                tok_decoded.clear();
+            } else if ch == '{' || ch == '}' {
+                expect_key = true;
+                after_launch_options_key = false;
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_launch_options_line(lines: &mut [String], line_idx: usize, new_val: &str) -> bool {
+    let Some(raw) = lines.get(line_idx).cloned() else {
+        return false;
+    };
+    let (body, eol) = if let Some(b) = raw.strip_suffix("\r\n") {
+        (b, "\r\n")
+    } else if let Some(b) = raw.strip_suffix('\n') {
+        (b, "\n")
+    } else {
+        (raw.as_str(), "")
+    };
+    let escaped = escape_vdf_value(new_val);
+    if let Some(in_place) = replace_quoted_launch_options_in_line(&raw, &escaped) {
+        lines[line_idx] = in_place;
+        return true;
+    }
+    let indent_len = body.len() - body.trim_start_matches(char::is_whitespace).len();
+    let indent = &body[..indent_len];
+    lines[line_idx] = format!("{indent}\"LaunchOptions\"\t\t\"{escaped}\"{eol}");
+    true
+}
+
+/// Добавляет `-condebug` в `LaunchOptions` для Deadlock (`1422450`) внутри секции `apps` в `localconfig.vdf`.
+/// Возвращает `None`, если секция не найдена или `-condebug` уже прописан.
+pub fn ensure_deadlock_condebug_in_vdf(text: &str) -> Option<String> {
+    let action = inspect_deadlock_vdf(text);
+    let default_eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+
+    match action {
+        DeadlockVdfAction::AlreadyPresent { .. } | DeadlockVdfAction::NotFound => None,
+        DeadlockVdfAction::ReplaceLaunchOptions { line_idx, cur_val } => {
+            let new_val = if cur_val.trim().is_empty() {
+                "-condebug".to_owned()
+            } else {
+                format!("{} -condebug", cur_val.trim_end())
+            };
+            rewrite_launch_options_line(&mut lines, line_idx, &new_val).then(|| lines.concat())
+        }
+        DeadlockVdfAction::InsertBeforeClose {
+            close_line_idx,
+            close_brace_byte_idx,
+        } => {
+            let close_raw = lines.get(close_line_idx)?;
+            let close_body = close_raw
+                .strip_suffix("\r\n")
+                .or_else(|| close_raw.strip_suffix('\n'))
+                .unwrap_or(close_raw);
+            let close_indent_len =
+                close_body.len() - close_body.trim_start_matches(char::is_whitespace).len();
+            let close_indent = &close_body[..close_indent_len];
+
+            // Если закрывающая скобка стоит в однострочном блоке (например `"1422450" { }`),
+            // вставляем пару `"LaunchOptions"` прямо перед `}`, сохраняя валидный VDF.
+            if close_brace_byte_idx > close_indent_len && close_brace_byte_idx <= close_raw.len() {
+                let prefix = &close_raw[..close_brace_byte_idx];
+                let suffix = &close_raw[close_brace_byte_idx..];
+                let sep = if prefix.ends_with(char::is_whitespace) { "" } else { " " };
+                lines[close_line_idx] = format!("{prefix}{sep}\"LaunchOptions\" \"-condebug\" {suffix}");
+                return Some(lines.concat());
+            }
+
+            let inserted = format!("{close_indent}\t\"LaunchOptions\"\t\t\"-condebug\"{default_eol}");
+            lines.insert(close_line_idx, inserted);
+            Some(lines.concat())
+        }
+    }
+}
+
+/// Убирает только флаг `-condebug` из `LaunchOptions` для Deadlock (`1422450`),
+/// сохраняя остальные аргументы запуска игрока и форматирование `localconfig.vdf`.
+pub fn remove_deadlock_condebug_in_vdf(text: &str) -> Option<String> {
+    let DeadlockVdfAction::AlreadyPresent { line_idx, cur_val } = inspect_deadlock_vdf(text)
+    else {
+        return None;
+    };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let kept: Vec<&str> = split_launch_args_preserving_quotes(&cur_val)
+        .into_iter()
+        .filter(|arg| !is_condebug_arg(arg))
+        .collect();
+    let new_val = kept.join(" ");
+    rewrite_launch_options_line(&mut lines, line_idx, &new_val).then(|| lines.concat())
+}
+
+fn resolve_userdata_dir(steam_dir: &Path) -> Result<PathBuf, String> {
+    let resolved_root;
+    let root = if !steam_dir.as_os_str().is_empty() && steam_dir.exists() {
+        steam_dir
+    } else {
+        resolved_root = find_steam_path().ok_or_else(|| "Папка Steam не найдена".to_owned())?;
+        resolved_root.as_path()
+    };
+
+    let userdata = root.join("userdata");
+    if !userdata.is_dir() {
+        return Err(format!(
+            "Папка профилей Steam не найдена: {}",
+            userdata.display()
+        ));
+    }
+    Ok(userdata)
+}
+
+fn transform_localconfigs_condebug<F>(
+    userdata: &Path,
+    create_backup: bool,
+    transform: F,
+) -> Result<usize, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let entries = std::fs::read_dir(userdata)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", userdata.display()))?;
+    let mut patched = 0usize;
+
+    for entry in entries.flatten() {
+        let vdf = entry.path().join("config").join("localconfig.vdf");
+        if !vdf.is_file() {
+            continue;
+        }
+        let safe_vdf = crate::fs_safe::ensure_safe_path_within(&vdf, userdata)?;
+        let mut raw_bytes = crate::fs_safe::read_bytes_with_retry(&safe_vdf)
+            .map_err(|e| format!("Не удалось прочитать {}: {e}", safe_vdf.display()))?;
+        let updated_opt = {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            transform(&text)
+        };
+        let Some(mut updated) = updated_opt else {
+            raw_bytes.zeroize();
+            continue;
+        };
+
+        if create_backup {
+            let bak = crate::fs_safe::ensure_safe_path_within(
+                &safe_vdf.with_file_name("localconfig.vdf.shaurmeaw.bak"),
+                userdata,
+            )?;
+            if !bak.exists() {
+                let bak_res = crate::fs_safe::atomic_write_with_retry(&bak, &raw_bytes);
+                if let Err(e) = bak_res {
+                    raw_bytes.zeroize();
+                    updated.zeroize();
+                    return Err(format!("Не удалось создать бэкап {}: {e}", bak.display()));
+                }
+            }
+        }
+        raw_bytes.zeroize();
+        let write_res = crate::fs_safe::atomic_write_with_retry(&safe_vdf, updated.as_bytes());
+        updated.zeroize();
+        write_res.map_err(|e| format!("Не удалось записать {}: {e}", safe_vdf.display()))?;
+        patched += 1;
+    }
+
+    Ok(patched)
+}
+
+/// Прописывает `-condebug` в `userdata\*\config\localconfig.vdf` для всех профилей, где есть Deadlock (`1422450`).
+/// Перед изменением создаёт однократную резервную копию `localconfig.vdf.shaurmeaw.bak`.
+pub fn patch_localconfigs_with_condebug(steam_dir: &Path) -> Result<usize, String> {
+    let userdata = resolve_userdata_dir(steam_dir)?;
+    transform_localconfigs_condebug(&userdata, true, ensure_deadlock_condebug_in_vdf)
+}
+
+/// Проверяет, прописан ли флаг `-condebug` для Deadlock хотя бы в одном `localconfig.vdf`.
+pub fn has_any_localconfig_condebug(steam_dir: &Path) -> bool {
+    let Ok(userdata) = resolve_userdata_dir(steam_dir) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&userdata) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let vdf = entry.path().join("config").join("localconfig.vdf");
+        if !vdf.is_file() {
+            continue;
+        }
+        let Ok(safe_vdf) = crate::fs_safe::ensure_safe_path_within(&vdf, &userdata) else {
+            continue;
+        };
+        let Ok(mut raw_bytes) = crate::fs_safe::read_bytes_with_retry(&safe_vdf) else {
+            continue;
+        };
+        let found = {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            matches!(inspect_deadlock_vdf(&text), DeadlockVdfAction::AlreadyPresent { .. })
+        };
+        raw_bytes.zeroize();
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Убирает флаг `-condebug` из `userdata\*\config\localconfig.vdf` для всех профилей, где он прописан.
+/// Если папка Steam или `userdata` не найдена — возвращает `Ok(0)`.
+pub fn unpatch_localconfigs_condebug(steam_dir: &Path) -> Result<usize, String> {
+    let Ok(userdata) = resolve_userdata_dir(steam_dir) else {
+        return Ok(0);
+    };
+    transform_localconfigs_condebug(&userdata, false, remove_deadlock_condebug_in_vdf)
 }
 
 #[cfg(test)]
@@ -510,47 +977,47 @@ mod tests {
         let vdf = r#"
 "users"
 {
-	"76561199496644343"
+	"76561197960365728"
 	{
-		"AccountName"		"platonboard"
-		"PersonaName"		"ShaurMeaw"
+		"AccountName"		"test_account_1"
+		"PersonaName"		"TestPlayer"
 		"AutoLogin"		"1"
-		"timestamp"		"1795198000"
+		"timestamp"		"1700000100"
 	}
-	"76561199843311203"
+	"76561197960465728"
 	{
-		"AccountName"		"other"
-		"PersonaName"		"Оставь отзыв пж <3"
+		"AccountName"		"test_account_2"
+		"PersonaName"		"SecondPlayer"
 		"MostRecent"		"1"
 		"AutoLogin"		"0"
-		"timestamp"		"1795199000"
+		"timestamp"		"1700000200"
 	}
 	"76561198000000001"
 	{
 		"AccountName"		"third"
-		"PersonaName"		"Добрая собачка :3"
-		"timestamp"		"1794080796"
+		"PersonaName"		"ThirdPlayer"
+		"timestamp"		"1700000000"
 	}
 }
 "#;
-        // 1. Приоритет активного ActiveUser из реестра (76561197960265728 + 1536378615 = 76561199496644343)
+        // 1. Приоритет активного ActiveUser из реестра (76561197960265728 + 100000 = 76561197960365728)
         assert_eq!(
-            parse_loginusers_persona(vdf, Some(1_536_378_615)).as_deref(),
-            Some("ShaurMeaw")
+            parse_loginusers_persona(vdf, Some(100_000)).as_deref(),
+            Some("TestPlayer")
         );
         // 2. Fallback без ActiveUser -> MostRecent = "1"
         assert_eq!(
             parse_loginusers_persona(vdf, None).as_deref(),
-            Some("Оставь отзыв пж <3")
+            Some("SecondPlayer")
         );
 
         // 3. Fallback без MostRecent -> AutoLogin = "1", иначе максимальный timestamp
         let vdf_no_recent = r#"
 "users"
 {
-	"76561199496644343"
+	"76561197960365728"
 	{
-		"PersonaName"		"ShaurMeaw"
+		"PersonaName"		"TestPlayer"
 		"AutoLogin"		"1"
 		"timestamp"		"100"
 	}
@@ -564,13 +1031,13 @@ mod tests {
 "#;
         assert_eq!(
             parse_loginusers_persona(vdf_no_recent, None).as_deref(),
-            Some("ShaurMeaw")
+            Some("TestPlayer")
         );
 
         let vdf_ts_only = r#"
 "users"
 {
-	"76561199496644343"
+	"76561197960365728"
 	{
 		"PersonaName"		"Older"
 		"timestamp"		"100"
@@ -595,10 +1062,187 @@ mod tests {
 {
 	"friends"
 	{
-		"PersonaName"		"ShaurMeaw"
+		"PersonaName"		"TestPlayer"
 	}
 }
 "#;
-        assert_eq!(parse_localconfig_persona(local).as_deref(), Some("ShaurMeaw"));
+        assert_eq!(parse_localconfig_persona(local).as_deref(), Some("TestPlayer"));
+    }
+
+    #[test]
+    fn test_ensure_deadlock_condebug_patches_apps_launch_options_and_keeps_hex_blobs() {
+        let hex_line =
+            "\t\t\"1422450\"\t\t\"3200000004000000f746935bdeadbeef1422450\"";
+        let vdf = format!(
+            "\"UserLocalConfigStore\"\r\n\
+{{\r\n\
+\t\"AppInfo\"\r\n\
+\t{{\r\n\
+{hex_line}\r\n\
+\t}}\r\n\
+\t\"Software\"\r\n\
+\t{{\r\n\
+\t\t\"Valve\"\r\n\
+\t\t{{\r\n\
+\t\t\t\"Steam\"\r\n\
+\t\t\t{{\r\n\
+\t\t\t\t\"apps\"\r\n\
+\t\t\t\t{{\r\n\
+\t\t\t\t\t\"1422450\"\r\n\
+\t\t\t\t\t{{\r\n\
+\t\t\t\t\t\t\"LastPlayed\"\t\t\"1700000100\"\r\n\
+\t\t\t\t\t\t\"LaunchOptions\"\t\t\"+exec autoexec.cfg -high \"\r\n\
+\t\t\t\t\t}}\r\n\
+\t\t\t\t}}\r\n\
+\t\t\t}}\r\n\
+\t\t}}\r\n\
+\t}}\r\n\
+\t\"WebStorage\"\r\n\
+\t{{\r\n\
+\t\t\"apps\"\r\n\
+\t\t{{\r\n\
+\t\t\t\"1422450\"\r\n\
+\t\t\t{{\r\n\
+\t\t\t\t\"DefaultLaunchOption\"\t\t\"0\"\r\n\
+\t\t\t}}\r\n\
+\t\t}}\r\n\
+\t}}\r\n\
+}}\r\n"
+        );
+
+        assert!(!has_deadlock_condebug_in_vdf(&vdf));
+        let patched = ensure_deadlock_condebug_in_vdf(&vdf)
+            .expect("должен добавить -condebug в существующую строку LaunchOptions");
+
+        assert!(has_deadlock_condebug_in_vdf(&patched));
+        assert!(patched.contains("\"LaunchOptions\"\t\t\"+exec autoexec.cfg -high -condebug\"\r\n"));
+        assert!(patched.contains(hex_line));
+        assert!(!patched.contains("\"DefaultLaunchOption\"\t\t\"0\"\r\n\t\t\t\"LaunchOptions\""));
+        assert!(ensure_deadlock_condebug_in_vdf(&patched).is_none());
+    }
+
+    #[test]
+    fn test_ensure_deadlock_condebug_inserts_launch_options_when_missing() {
+        let vdf = "\"UserLocalConfigStore\"\n\
+{\n\
+\t\"Software\"\n\
+\t{\n\
+\t\t\"Valve\"\n\
+\t\t{\n\
+\t\t\t\"Steam\"\n\
+\t\t\t{\n\
+\t\t\t\t\"apps\"\n\
+\t\t\t\t{\n\
+\t\t\t\t\t\"1422450\"\n\
+\t\t\t\t\t{\n\
+\t\t\t\t\t\t\"LastPlayed\"\t\t\"1700000100\"\n\
+\t\t\t\t\t\t\"cloud\"\n\
+\t\t\t\t\t\t{\n\
+\t\t\t\t\t\t\t\"last_sync_state\"\t\t\"synchronized\"\n\
+\t\t\t\t\t\t}\n\
+\t\t\t\t\t}\n\
+\t\t\t\t}\n\
+\t\t\t}\n\
+\t\t}\n\
+\t}\n\
+}\n";
+
+        assert!(!has_deadlock_condebug_in_vdf(vdf));
+        let patched = ensure_deadlock_condebug_in_vdf(vdf)
+            .expect("должен вставить новую строку LaunchOptions перед закрывающей скобкой 1422450");
+        assert!(has_deadlock_condebug_in_vdf(&patched));
+        assert!(patched.contains("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-condebug\"\n\t\t\t\t\t}\n"));
+        assert!(ensure_deadlock_condebug_in_vdf(&patched).is_none());
+    }
+
+    #[test]
+    fn test_remove_deadlock_condebug_preserves_other_launch_options() {
+        let vdf_multi = "\"UserLocalConfigStore\"\r\n\
+{\r\n\
+\t\"Software\"\r\n\
+\t{\r\n\
+\t\t\"Valve\"\r\n\
+\t\t{\r\n\
+\t\t\t\"Steam\"\r\n\
+\t\t\t{\r\n\
+\t\t\t\t\"apps\"\r\n\
+\t\t\t\t{\r\n\
+\t\t\t\t\t\"1422450\"\r\n\
+\t\t\t\t\t{\r\n\
+\t\t\t\t\t\t\"LaunchOptions\"\t\t\"+exec autoexec.cfg -condebug -high\"\r\n\
+\t\t\t\t\t}\r\n\
+\t\t\t\t}\r\n\
+\t\t\t}\r\n\
+\t\t}\r\n\
+\t}\r\n\
+}\r\n";
+
+        let cleaned = remove_deadlock_condebug_in_vdf(vdf_multi)
+            .expect("должен убрать только -condebug, оставив остальные флаги");
+        assert!(!has_deadlock_condebug_in_vdf(&cleaned));
+        assert!(cleaned.contains("\"LaunchOptions\"\t\t\"+exec autoexec.cfg -high\"\r\n"));
+        assert!(remove_deadlock_condebug_in_vdf(&cleaned).is_none());
+
+        let vdf_only = vdf_multi.replace("+exec autoexec.cfg -condebug -high", "-condebug");
+        let root = std::env::temp_dir().join(format!(
+            "shaurmeaw_unpatch_vdf_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_dir = root.join("userdata").join("12345").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let vdf_path = cfg_dir.join("localconfig.vdf");
+        std::fs::write(&vdf_path, vdf_only.as_bytes()).unwrap();
+
+        assert!(has_any_localconfig_condebug(&root));
+        assert_eq!(unpatch_localconfigs_condebug(&root).unwrap(), 1);
+        assert!(!has_any_localconfig_condebug(&root));
+        let after = std::fs::read_to_string(&vdf_path).unwrap();
+        assert!(after.contains("\"LaunchOptions\"\t\t\"\"\r\n"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_vdf_multiline_quotes_singleline_block_and_preserve_quoted_spaces() {
+        let vdf_multiline = "\"UserLocalConfigStore\"\n\
+{\n\
+\t\"Notes\"\t\t\"line1 {\n\t} line2\"\n\
+\t\"Software\"\n\
+\t{\n\
+\t\t\"Valve\"\n\
+\t\t{\n\
+\t\t\t\"Steam\"\n\
+\t\t\t{\n\
+\t\t\t\t\"apps\"\n\
+\t\t\t\t{\n\
+\t\t\t\t\t\"1422450\"\n\
+\t\t\t\t\t{\n\
+\t\t\t\t\t\t\"LaunchOptions\"\t\t\"+exec \\\"my  cfg.cfg\\\" -condebug -high\"\n\
+\t\t\t\t\t}\n\
+\t\t\t\t}\n\
+\t\t\t}\n\
+\t\t}\n\
+\t}\n\
+}\n";
+
+        assert!(
+            has_deadlock_condebug_in_vdf(vdf_multiline),
+            "многострочные кавычки со скобками выше по файлу не должны сбивать стек VDF"
+        );
+        let cleaned = remove_deadlock_condebug_in_vdf(vdf_multiline)
+            .expect("должен убрать только -condebug");
+        assert!(
+            cleaned.contains("+exec \\\"my  cfg.cfg\\\" -high"),
+            "двойной пробел внутри кавыченного аргумента должен сохраняться: {cleaned}"
+        );
+
+        let vdf_one_line = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"1422450\" { \"LaunchOptions\" \"-novid\" }\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let patched_one_line = ensure_deadlock_condebug_in_vdf(vdf_one_line)
+            .expect("однострочный блок 1422450 должен патчиться -condebug");
+        assert!(has_deadlock_condebug_in_vdf(&patched_one_line));
     }
 }

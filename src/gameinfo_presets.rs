@@ -66,7 +66,7 @@ pub struct BackupEntry {
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 struct PresetMeta {
-    #[serde(default)]
+    #[serde(default, with = "crate::security::serde_dpapi_opt_string")]
     source_url: Option<String>,
 }
 
@@ -147,25 +147,25 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
         save_preset_in(
             dir,
             DEFAULT_PRESET_SHAURMEAW,
-            crate::embedded::shaurmeaw_gi(),
+            &crate::embedded::shaurmeaw_gi(),
             None,
         )?;
         save_preset_in(
             dir,
             DEFAULT_PRESET_PERFORMANCE_FPS,
-            crate::embedded::performance_fps_gi(),
+            &crate::embedded::performance_fps_gi(),
             None,
         )?;
         save_preset_in(
             dir,
             DEFAULT_PRESET_ULTRA_FPS,
-            crate::embedded::ultra_fps_gi(),
+            &crate::embedded::ultra_fps_gi(),
             None,
         )?;
         save_preset_in(
             dir,
             DEFAULT_PRESET_VALVE,
-            crate::embedded::valve_vanilla_gi(),
+            &crate::embedded::valve_vanilla_gi(),
             None,
         )?;
         save_preset_in(dir, DEFAULT_PRESET_MODS, MODS_PRESET_CONTENT, None)?;
@@ -184,7 +184,7 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
             save_preset_in(
                 dir,
                 DEFAULT_PRESET_PERFORMANCE_FPS,
-                crate::embedded::performance_fps_gi(),
+                &crate::embedded::performance_fps_gi(),
                 None,
             )?;
         }
@@ -193,7 +193,7 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
             save_preset_in(
                 dir,
                 DEFAULT_PRESET_ULTRA_FPS,
-                crate::embedded::ultra_fps_gi(),
+                &crate::embedded::ultra_fps_gi(),
                 None,
             )?;
         }
@@ -202,7 +202,7 @@ pub fn ensure_default_presets_in(dir: &Path) -> Result<(), String> {
             save_preset_in(
                 dir,
                 DEFAULT_PRESET_VALVE,
-                crate::embedded::valve_vanilla_gi(),
+                &crate::embedded::valve_vanilla_gi(),
                 None,
             )?;
         }
@@ -269,7 +269,8 @@ fn preset_sort_rank(name: &str) -> u8 {
 }
 
 pub fn fetch_official_valve_from_steamdb_in(dir: &Path) -> Result<String, String> {
-    let content = download_url_text(VALVE_STEAMDB_URL)?;
+    crate::security::validate_github_url(VALVE_STEAMDB_URL)?;
+    let content = download_url_text(VALVE_STEAMDB_URL, crate::security::validate_github_url)?;
     validate_gameinfo_text(&content)?;
     if !content.contains("SearchPaths") || !content.contains("ConVars") {
         return Err("Скачанный со SteamDB файл не содержит SearchPaths/ConVars".into());
@@ -280,7 +281,7 @@ pub fn fetch_official_valve_from_steamdb_in(dir: &Path) -> Result<String, String
 
 pub fn read_preset_in(dir: &Path, name: &str) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.gi"));
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.gi")), dir)?;
     crate::fs_safe::read_text_lossy_with_retry(&path)
         .map_err(|e| format!("Не удалось прочитать пресет «{clean}»: {e}"))
 }
@@ -292,7 +293,7 @@ pub fn save_preset_in(
     source_url: Option<String>,
 ) -> Result<String, String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.gi"));
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.gi")), dir)?;
     crate::fs_safe::atomic_write_with_retry(&path, content.as_bytes())
         .map_err(|e| format!("Не удалось сохранить пресет «{clean}»: {e}"))?;
 
@@ -324,8 +325,7 @@ pub fn import_from_file_in(
     src: &Path,
     name_override: Option<&str>,
 ) -> Result<String, String> {
-    let content = crate::fs_safe::read_text_lossy_with_retry(src)
-        .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+    let content = crate::fs_safe::read_safe_import_text(src, 2 * 1024 * 1024)?;
     validate_gameinfo_text(&content)?;
 
     let fallback_name = src
@@ -342,11 +342,9 @@ pub fn import_from_file_in(
 
 pub fn import_from_url_in(dir: &Path, url: &str, name: &str) -> Result<String, String> {
     let url = url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Ссылка должна начинаться с https:// или http://".into());
-    }
+    crate::security::verify_host_public_dns(url)?;
 
-    let content = download_url_text(url)?;
+    let content = download_url_text(url, crate::security::validate_user_external_url)?;
     validate_gameinfo_text(&content)?;
 
     let preset_name = if name.trim().is_empty() {
@@ -367,7 +365,8 @@ pub fn refresh_from_url_in(dir: &Path, name: &str) -> Result<String, String> {
         .and_then(|m| m.source_url.as_deref())
         .ok_or_else(|| format!("У профиля «{clean}» не привязана Raw-ссылка"))?;
 
-    let content = download_url_text(url)?;
+    crate::security::verify_host_public_dns(url)?;
+    let content = download_url_text(url, crate::security::validate_user_external_url)?;
     validate_gameinfo_text(&content)?;
     save_preset_in(dir, &clean, &content, Some(url.to_owned()))
 }
@@ -379,8 +378,10 @@ pub fn rename_preset_in(dir: &Path, old_name: &str, new_name: &str) -> Result<St
         return Ok(new_clean);
     }
 
-    let old_path = dir.join(format!("{old_clean}.gi"));
-    let new_path = dir.join(format!("{new_clean}.gi"));
+    let old_path =
+        crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{old_clean}.gi")), dir)?;
+    let new_path =
+        crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{new_clean}.gi")), dir)?;
     if !old_path.exists() {
         return Err(format!("Пресет «{old_clean}» не найден"));
     }
@@ -401,7 +402,7 @@ pub fn rename_preset_in(dir: &Path, old_name: &str, new_name: &str) -> Result<St
 
 pub fn delete_preset_in(dir: &Path, name: &str) -> Result<(), String> {
     let clean = sanitize_name(name)?;
-    let path = dir.join(format!("{clean}.gi"));
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.gi")), dir)?;
     if !path.exists() {
         return Err(format!("Пресет «{clean}» не найден"));
     }
@@ -436,9 +437,10 @@ pub fn create_timestamped_backup_in(
         idx += 1;
     }
 
+    let safe_dst = crate::fs_safe::ensure_safe_path_within(&dst, backups_dir)?;
     let bytes = crate::fs_safe::read_bytes_with_retry(&gi)
         .map_err(|e| format!("Не удалось прочитать gameinfo.gi: {e}"))?;
-    crate::fs_safe::atomic_write_with_retry(&dst, &bytes)
+    crate::fs_safe::atomic_write_with_retry(&safe_dst, &bytes)
         .map_err(|e| format!("Не удалось создать бэкап gameinfo.gi: {e}"))?;
 
     rotate_backups(backups_dir, MAX_BACKUPS_TO_KEEP);
@@ -479,21 +481,27 @@ pub fn restore_backup_in(
     backup_path: &Path,
     game_path: &Path,
 ) -> Result<String, String> {
+    if !crate::steam::is_valid_game_dir(game_path) {
+        return Err("Папка Deadlock не найдена — укажите её во вкладке «Пути»".into());
+    }
     if !backup_path.exists() {
         return Err("Файл бэкапа не найден".into());
     }
+    let safe_bak = crate::fs_safe::ensure_safe_path_within(backup_path, backups_dir)?;
     let gi = gameinfo_file(game_path);
     if gi.exists() {
         let _ = create_timestamped_backup_in(backups_dir, game_path);
     } else if let Some(parent) = gi.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let citadel = game_path.join("game").join("citadel");
+    let safe_gi = crate::fs_safe::ensure_safe_path_within(&gi, &citadel)?;
 
-    let bytes = crate::fs_safe::read_bytes_with_retry(backup_path)
+    let bytes = crate::fs_safe::read_bytes_with_retry(&safe_bak)
         .map_err(|e| format!("Не удалось прочитать бэкап: {e}"))?;
-    crate::fs_safe::atomic_write_with_retry(&gi, &bytes)
+    crate::fs_safe::atomic_write_with_retry(&safe_gi, &bytes)
         .map_err(|e| format!("Не удалось восстановить бэкап: {e}"))?;
-    let name = backup_path
+    let name = safe_bak
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup.gi");
@@ -514,10 +522,27 @@ fn gameinfo_file(game_path: &Path) -> PathBuf {
 }
 
 fn validate_gameinfo_text(text: &str) -> Result<(), String> {
-    let lower = text.to_ascii_lowercase();
-    if text.trim().is_empty() || (!lower.contains("gameinfo") && !text.contains(CLEAN_VANILLA_MARKER))
-        || (!text.contains('{') && !text.contains(CLEAN_VANILLA_MARKER))
-    {
+    let clean = text.trim_start_matches('\u{feff}');
+    if clean.trim().is_empty() {
+        return Err("Файл не похож на корректный gameinfo.gi (пустой файл)".into());
+    }
+    if clean.contains(CLEAN_VANILLA_MARKER) {
+        return Ok(());
+    }
+    let has_gameinfo_block = clean.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        lower == "gameinfo"
+            || lower == "\"gameinfo\""
+            || lower.starts_with("\"gameinfo\"")
+            || lower.starts_with("gameinfo{")
+            || lower.starts_with("gameinfo ")
+            || lower.starts_with("gameinfo\t")
+    });
+    if !has_gameinfo_block || !clean.contains('{') || !clean.contains('}') {
         return Err("Файл не похож на корректный gameinfo.gi (не найдена секция GameInfo)".into());
     }
     Ok(())
@@ -528,384 +553,42 @@ pub fn sanitize_name(raw: &str) -> Result<String, String> {
         .map_err(|e| if e == "Введите корректное название" { "Введите корректное название профиля".into() } else { e })
 }
 
-#[cfg(windows)]
-mod win_http {
-    use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
-
-    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
-    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
-    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-    const INTERNET_SCHEME_HTTP: i32 = 1;
-    const INTERNET_SCHEME_HTTPS: i32 = 2;
-    const MAX_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
-
-    #[repr(C)]
-    struct UrlComponentsW {
-        dw_struct_size: u32,
-        lpsz_scheme: *mut u16,
-        dw_scheme_length: u32,
-        n_scheme: i32,
-        lpsz_host_name: *mut u16,
-        dw_host_name_length: u32,
-        n_port: u16,
-        lpsz_user_name: *mut u16,
-        dw_user_name_length: u32,
-        lpsz_password: *mut u16,
-        dw_password_length: u32,
-        lpsz_url_path: *mut u16,
-        dw_url_path_length: u32,
-        lpsz_extra_info: *mut u16,
-        dw_extra_info_length: u32,
+fn download_url_text<F>(url: &str, allow_url: F) -> Result<String, String>
+where
+    F: Fn(&str) -> Result<(), String>,
+{
+    const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+    let opts = crate::win_http::HttpRequestOptions {
+        user_agent: concat!("ShaurMeaw/", env!("CARGO_PKG_VERSION")),
+        accept: None,
+        connect_timeout_ms: 10_000,
+        receive_timeout_ms: 10_000,
+        total_deadline: std::time::Duration::from_secs(10),
+        max_redirects: crate::win_http::DEFAULT_MAX_REDIRECTS,
+    };
+    let text = crate::win_http::get_utf8_limited(url, &opts, MAX_DOWNLOAD_BYTES, true, allow_url)?;
+    if text.trim().is_empty() {
+        return Err("Сервер вернул пустой ответ".into());
     }
-
-    #[link(name = "winhttp")]
-    extern "system" {
-        fn WinHttpOpen(
-            psz_agent_w: *const u16,
-            dw_access_type: u32,
-            psz_proxy_w: *const u16,
-            psz_proxy_bypass_w: *const u16,
-            dw_flags: u32,
-        ) -> *mut c_void;
-        fn WinHttpCloseHandle(h_internet: *mut c_void) -> i32;
-        fn WinHttpSetTimeouts(
-            h_internet: *mut c_void,
-            n_resolve_timeout: i32,
-            n_connect_timeout: i32,
-            n_send_timeout: i32,
-            n_receive_timeout: i32,
-        ) -> i32;
-        fn WinHttpSetOption(
-            h_internet: *mut c_void,
-            dw_option: u32,
-            lp_buffer: *const c_void,
-            dw_buffer_length: u32,
-        ) -> i32;
-        fn WinHttpCrackUrl(
-            pwsz_url: *const u16,
-            dw_url_length: u32,
-            dw_flags: u32,
-            lp_url_components: *mut UrlComponentsW,
-        ) -> i32;
-        fn WinHttpConnect(
-            h_session: *mut c_void,
-            pswz_server_name: *const u16,
-            n_server_port: u16,
-            dw_reserved: u32,
-        ) -> *mut c_void;
-        fn WinHttpOpenRequest(
-            h_connect: *mut c_void,
-            pwsz_verb: *const u16,
-            pwsz_object_name: *const u16,
-            pwsz_version: *const u16,
-            pwsz_referrer: *const u16,
-            ppwsz_accept_types: *const *const u16,
-            dw_flags: u32,
-        ) -> *mut c_void;
-        fn WinHttpSendRequest(
-            h_request: *mut c_void,
-            lpsz_headers: *const u16,
-            dw_headers_length: u32,
-            lp_optional: *mut c_void,
-            dw_optional_length: u32,
-            dw_total_length: u32,
-            dw_context: usize,
-        ) -> i32;
-        fn WinHttpReceiveResponse(h_request: *mut c_void, lp_reserved: *mut c_void) -> i32;
-        fn WinHttpQueryHeaders(
-            h_request: *mut c_void,
-            dw_info_level: u32,
-            pwsz_name: *const u16,
-            lp_buffer: *mut c_void,
-            lpdw_buffer_length: *mut u32,
-            lpdw_index: *mut u32,
-        ) -> i32;
-        fn WinHttpQueryDataAvailable(
-            h_request: *mut c_void,
-            lpdw_number_of_bytes_available: *mut u32,
-        ) -> i32;
-        fn WinHttpReadData(
-            h_request: *mut c_void,
-            lp_buffer: *mut c_void,
-            dw_number_of_bytes_to_read: u32,
-            lpdw_number_of_bytes_read: *mut u32,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetLastError() -> u32;
-    }
-
-    struct HttpHandle(*mut c_void);
-
-    impl Drop for HttpHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { WinHttpCloseHandle(self.0) };
-            }
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) struct ParsedUrl {
-        pub is_https: bool,
-        pub host: String,
-        pub port: u16,
-        pub path_and_query: String,
-    }
-
-    fn to_wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    fn last_err(stage: &str) -> String {
-        let code = unsafe { GetLastError() };
-        format!("Ошибка сети WinHTTP ({stage}, код {code})")
-    }
-
-    pub(super) fn crack_url(url: &str) -> Result<ParsedUrl, String> {
-        let trimmed = url.trim();
-        let url_no_nul: Vec<u16> = trimmed.encode_utf16().collect();
-        if url_no_nul.is_empty() {
-            return Err("Укажите корректный URL".into());
-        }
-        let buf_len = url_no_nul.len() + 16;
-        let mut scheme = vec![0u16; buf_len];
-        let mut host = vec![0u16; buf_len];
-        let mut path = vec![0u16; buf_len];
-        let mut extra = vec![0u16; buf_len];
-
-        let mut url_z = url_no_nul.clone();
-        url_z.push(0);
-
-        let mut comps: UrlComponentsW = unsafe { zeroed() };
-        comps.dw_struct_size = size_of::<UrlComponentsW>() as u32;
-        comps.lpsz_scheme = scheme.as_mut_ptr();
-        comps.dw_scheme_length = scheme.len() as u32;
-        comps.lpsz_host_name = host.as_mut_ptr();
-        comps.dw_host_name_length = host.len() as u32;
-        comps.lpsz_url_path = path.as_mut_ptr();
-        comps.dw_url_path_length = path.len() as u32;
-        comps.lpsz_extra_info = extra.as_mut_ptr();
-        comps.dw_extra_info_length = extra.len() as u32;
-
-        let ok = unsafe { WinHttpCrackUrl(url_z.as_ptr(), url_no_nul.len() as u32, 0, &mut comps) };
-        if ok == 0 {
-            return Err(last_err("разбор URL"));
-        }
-
-        let is_https = match comps.n_scheme {
-            INTERNET_SCHEME_HTTPS => true,
-            INTERNET_SCHEME_HTTP => false,
-            _ => return Err("Поддерживаются только ссылки http:// и https://".into()),
-        };
-
-        let host_len = (comps.dw_host_name_length as usize).min(host.len());
-        let host_s = String::from_utf16_lossy(&host[..host_len]);
-        if host_s.is_empty() {
-            return Err("В ссылке не указан хост".into());
-        }
-
-        let path_len = (comps.dw_url_path_length as usize).min(path.len());
-        let extra_len = (comps.dw_extra_info_length as usize).min(extra.len());
-        let path_s = String::from_utf16_lossy(&path[..path_len]);
-        let extra_s = String::from_utf16_lossy(&extra[..extra_len]);
-        let mut path_and_query = if path_s.is_empty() {
-            format!("/{extra_s}")
-        } else {
-            format!("{path_s}{extra_s}")
-        };
-        if !path_and_query.starts_with('/') {
-            path_and_query.insert(0, '/');
-        }
-
-        Ok(ParsedUrl {
-            is_https,
-            host: host_s,
-            port: comps.n_port,
-            path_and_query,
-        })
-    }
-
-    pub(super) fn download_text(url: &str) -> Result<String, String> {
-        let parsed = crack_url(url)?;
-        let ua_w = to_wide_z(concat!("ShaurMeaw/", env!("CARGO_PKG_VERSION")));
-
-        let raw_session = unsafe {
-            let automatic = WinHttpOpen(
-                ua_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                0,
-            );
-            if automatic.is_null() {
-                // Запасной режим прокси для Windows 7
-                WinHttpOpen(
-                    ua_w.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    null(),
-                    null(),
-                    0,
-                )
-            } else {
-                automatic
-            }
-        };
-        if raw_session.is_null() {
-            return Err(last_err("WinHttpOpen"));
-        }
-        let session = HttpHandle(raw_session);
-
-        unsafe {
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000);
-            if parsed.is_https {
-                let mut tls_both =
-                    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-                if WinHttpSetOption(
-                    session.0,
-                    WINHTTP_OPTION_SECURE_PROTOCOLS,
-                    std::ptr::from_ref(&tls_both).cast::<c_void>(),
-                    size_of::<u32>() as u32,
-                ) == 0
-                {
-                    tls_both = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-                    let _ = WinHttpSetOption(
-                        session.0,
-                        WINHTTP_OPTION_SECURE_PROTOCOLS,
-                        std::ptr::from_ref(&tls_both).cast::<c_void>(),
-                        size_of::<u32>() as u32,
-                    );
-                }
-            }
-        }
-
-        let host_w = to_wide_z(&parsed.host);
-        let raw_conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) };
-        if raw_conn.is_null() {
-            return Err(last_err("WinHttpConnect"));
-        }
-        let conn = HttpHandle(raw_conn);
-
-        let method_w = to_wide_z("GET");
-        let object_w = to_wide_z(&parsed.path_and_query);
-        let flags = if parsed.is_https { WINHTTP_FLAG_SECURE } else { 0 };
-        let raw_req = unsafe {
-            WinHttpOpenRequest(
-                conn.0,
-                method_w.as_ptr(),
-                object_w.as_ptr(),
-                null(),
-                null(),
-                null(),
-                flags,
-            )
-        };
-        if raw_req.is_null() {
-            return Err(last_err("WinHttpOpenRequest"));
-        }
-        let req = HttpHandle(raw_req);
-
-        if unsafe { WinHttpSendRequest(req.0, null(), 0, null_mut(), 0, 0, 0) } == 0 {
-            return Err(last_err("отправка запроса"));
-        }
-        if unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0 {
-            return Err(last_err("получение ответа"));
-        }
-
-        let mut status: u32 = 0;
-        let mut status_len = size_of::<u32>() as u32;
-        if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                std::ptr::from_mut(&mut status).cast::<c_void>(),
-                &mut status_len,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(last_err("чтение HTTP-статуса"));
-        }
-        if !(200..=299).contains(&status) {
-            return Err(format!("Сервер вернул HTTP статус {status}"));
-        }
-
-        let mut body = Vec::new();
-        loop {
-            let mut avail: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
-                return Err(last_err("чтение размера данных"));
-            }
-            if avail == 0 {
-                break;
-            }
-            let chunk = avail as usize;
-            if body.len().saturating_add(chunk) > MAX_DOWNLOAD_BYTES {
-                return Err("Скачиваемый файл превышает допустимый предел 16 МБ".into());
-            }
-            let old_len = body.len();
-            body.resize(old_len + chunk, 0);
-            let mut read: u32 = 0;
-            if unsafe {
-                WinHttpReadData(
-                    req.0,
-                    body[old_len..].as_mut_ptr().cast::<c_void>(),
-                    avail,
-                    &mut read,
-                )
-            } == 0
-            {
-                return Err(last_err("чтение тела ответа"));
-            }
-            body.truncate(old_len + read as usize);
-            if read == 0 {
-                break;
-            }
-        }
-
-        if body.contains(&0) {
-            return Err("Скачанный файл является бинарным, а не текстовым конфигом".into());
-        }
-        let text = match String::from_utf8(body) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        };
-        if text.trim().is_empty() {
-            return Err("Сервер вернул пустой ответ".into());
-        }
-        Ok(text)
-    }
-}
-
-fn download_url_text(url: &str) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        win_http::download_text(url)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = url;
-        Err("Загрузка по URL поддерживается только в Windows".into())
-    }
+    Ok(text)
 }
 
 fn guess_name_from_url(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    let last_seg = without_query.rsplit('/').next().unwrap_or("RemoteConfig");
-    let stem = last_seg
-        .strip_suffix(".gi")
-        .or_else(|| last_seg.strip_suffix(".txt"))
-        .unwrap_or(last_seg);
+    let without_suffix = url.split(['?', '#']).next().unwrap_or(url);
+    let last_seg = without_suffix
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .unwrap_or("RemoteConfig");
+    let lower = last_seg.to_ascii_lowercase();
+    let stem = if lower.ends_with(".gi") && last_seg.len() > 3 {
+        &last_seg[..last_seg.len() - 3]
+    } else if lower.ends_with(".txt") && last_seg.len() > 4 {
+        &last_seg[..last_seg.len() - 4]
+    } else {
+        last_seg
+    };
     sanitize_name(stem).unwrap_or_else(|_| "Конфиг по ссылке".to_owned())
 }
 
@@ -922,8 +605,8 @@ fn load_meta(dir: &Path) -> PresetsMetaFile {
 
 fn save_meta(dir: &Path, meta: &PresetsMetaFile) -> Result<(), String> {
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    crate::fs_safe::atomic_write_with_retry(&meta_path(dir), json.as_bytes())
-        .map_err(|e| e.to_string())
+    let safe = crate::fs_safe::ensure_safe_path_within(&meta_path(dir), dir)?;
+    crate::fs_safe::atomic_write_with_retry(&safe, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Форматирует `SystemTime` в читаемую дату (`DD.MM.YYYY HH:MM`, UTC).
@@ -1028,7 +711,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_winhttp_crack_url_parses_https_and_query() {
-        let p = win_http::crack_url(VALVE_STEAMDB_URL).unwrap();
+        let p = crate::win_http::crack_url(VALVE_STEAMDB_URL).unwrap();
         assert!(p.is_https);
         assert_eq!(p.host, "raw.githubusercontent.com");
         assert_eq!(p.port, 443);
@@ -1037,12 +720,75 @@ mod tests {
             "/SteamDatabase/GameTracking-Deadlock/master/game/citadel/gameinfo.gi"
         );
 
-        let p2 = win_http::crack_url("http://example.com:8080/cfg?a=1").unwrap();
+        let p2 = crate::win_http::crack_url("http://example.com:8080/cfg?a=1").unwrap();
         assert!(!p2.is_https);
         assert_eq!(p2.host, "example.com");
         assert_eq!(p2.port, 8080);
         assert_eq!(p2.path_and_query, "/cfg?a=1");
 
-        assert!(win_http::crack_url("file:///C:/test.txt").is_err());
+        assert!(crate::win_http::crack_url("file:///C:/test.txt").is_err());
+    }
+
+    #[test]
+    fn test_validate_gameinfo_text_strict_checks() {
+        assert!(validate_gameinfo_text("<html><body>hello</body></html>").is_err());
+        assert!(validate_gameinfo_text("// just GameInfo in comment").is_err());
+        assert!(validate_gameinfo_text("\"GameInfo\"\n{\n    game \"citadel\"\n}").is_ok());
+        assert!(validate_gameinfo_text("GameInfo\n{\n    game \"citadel\"\n}").is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_preset_meta_dpapi_encrypts_source_url() {
+        let secret_url = "https://gist.githubusercontent.com/user/deadlock/raw/gameinfo.gi";
+        let meta = PresetMeta {
+            source_url: Some(secret_url.to_owned()),
+        };
+        let json = serde_json::to_string(&meta).expect("serialize meta");
+        assert!(
+            !json.contains("gist.githubusercontent.com"),
+            "source_url должен быть зашифрован DPAPI в JSON"
+        );
+        assert!(json.contains("dpapi:"));
+        let decoded: PresetMeta = serde_json::from_str(&json).expect("deserialize meta");
+        assert_eq!(decoded.source_url.as_deref(), Some(secret_url));
+    }
+
+    #[test]
+    fn test_restore_backup_rejects_invalid_game_dir_and_guess_name_strips_fragment_and_case() {
+        let root = std::env::temp_dir().join(format!(
+            "shaurmeaw_restore_guard_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backups_dir = root.join("backups");
+        let invalid_game_dir = root.join("not_a_deadlock_install");
+        fs::create_dir_all(&backups_dir).unwrap();
+        let bak_file = backups_dir.join("gameinfo_2026-11-29_00-00-00.gi");
+        fs::write(&bak_file, "\"GameInfo\"\n{\n    game \"citadel\"\n}\n").unwrap();
+
+        let res = restore_backup_in(&backups_dir, &bak_file, &invalid_game_dir);
+        assert!(
+            res.is_err(),
+            "restore_backup_in обязан отклонять невалидную папку Deadlock до создания подпапок"
+        );
+        assert!(
+            !invalid_game_dir.join("game").exists(),
+            "невалидный путь не должен создавать каталог game/citadel"
+        );
+
+        assert_eq!(
+            guess_name_from_url("https://example.com/cfg/MyConfig.GI#v2"),
+            "MyConfig"
+        );
+        assert_eq!(
+            guess_name_from_url("https://example.com/cfg/test_cfg.TXT?raw=1#section"),
+            "test_cfg"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

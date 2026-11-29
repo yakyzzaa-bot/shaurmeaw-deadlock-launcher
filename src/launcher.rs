@@ -29,7 +29,7 @@ pub fn resolve_autoexec_content_in(s: &Settings, presets_dir: &Path) -> String {
 
     let raw = autoexec_presets::read_preset_in(presets_dir, preset).unwrap_or_else(|_| {
         if preset.is_empty() || preset == PRESET_SHAURMEAW {
-            crate::embedded::shaurmeaw_autoexec().to_owned()
+            crate::embedded::shaurmeaw_autoexec()
         } else {
             build_autoexec(s)
         }
@@ -58,7 +58,8 @@ pub fn write_autoexec_with_content(s: &Settings, content: &str) -> Result<PathBu
     let dir = steam::cfg_dir(&game);
     fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать {}: {e}", dir.display()))?;
 
-    let file = dir.join("autoexec.cfg");
+    let citadel = game.join("game").join("citadel");
+    let file = crate::fs_safe::ensure_safe_path_within(&dir.join("autoexec.cfg"), &citadel)?;
     if file.exists() {
         let old_bytes = read_bytes_with_retry(&file)
             .map_err(|e| format!("Не удалось прочитать {}: {e}", file.display()))?;
@@ -66,11 +67,20 @@ pub fn write_autoexec_with_content(s: &Settings, content: &str) -> Result<PathBu
         let old_clean = old_text.trim_start_matches('\u{feff}');
 
         if !old_clean.starts_with(MARKER) && !old_clean.starts_with(OLD_MARKER) {
-            let backup = dir.join("autoexec.cfg.bak");
+            let backup = crate::fs_safe::ensure_safe_path_within(
+                &dir.join("autoexec.cfg.bak"),
+                &citadel,
+            )?;
             if let Err(e) = atomic_write_with_retry(&backup, &old_bytes) {
                 if e.kind() == ErrorKind::PermissionDenied {
                     let fallback_dir = Settings::gameinfo_backups_dir();
-                    let fallback_bak = fallback_dir.join("autoexec.cfg.bak");
+                    fs::create_dir_all(&fallback_dir).map_err(|e2| {
+                        format!("Не удалось создать резервную папку: {e2}")
+                    })?;
+                    let fallback_bak = crate::fs_safe::ensure_safe_path_within(
+                        &fallback_dir.join("autoexec.cfg.bak"),
+                        &fallback_dir,
+                    )?;
                     atomic_write_with_retry(&fallback_bak, &old_bytes).map_err(|e2| {
                         format!(
                             "Не удалось сделать бэкап autoexec.cfg (нет прав на запись в папку игры и резервную папку): {e2}. Запустите ShaurMeaw.exe от имени администратора."
@@ -112,6 +122,37 @@ pub fn build_steam_run_uri(args: &[String]) -> String {
     format!("steam://run/{}//{}", steam::APP_ID, encoded.join("%20"))
 }
 
+/// Возвращает `autoexec.cfg` к состоянию Valve: если был сохранён пользовательский `autoexec.cfg.bak` —
+/// восстанавливает его; иначе удаляет автогенерированный лаунчером `autoexec.cfg` (не затрагивая сторонний файл).
+pub fn reset_autoexec_to_valve(game_path: &Path) -> Result<String, String> {
+    if !steam::is_valid_game_dir(game_path) {
+        return Err("Папка Deadlock не найдена — проверьте путь в Настройках".into());
+    }
+    if crate::tools::has_autoexec_backup(game_path) {
+        return crate::tools::restore_autoexec_backup(game_path);
+    }
+
+    let raw_file = steam::cfg_dir(game_path).join("autoexec.cfg");
+    if !raw_file.exists() {
+        return Ok("autoexec.cfg отсутствует (чисто)".into());
+    }
+
+    let citadel = game_path.join("game").join("citadel");
+    let file = crate::fs_safe::ensure_safe_path_within(&raw_file, &citadel)?;
+    let bytes = read_bytes_with_retry(&file)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let clean = text.trim_start_matches('\u{feff}');
+    if clean.starts_with(MARKER) || clean.starts_with(OLD_MARKER) {
+        crate::fs_safe::clear_readonly(&file);
+        fs::remove_file(&file)
+            .map_err(|e| format!("Не удалось удалить автогенерированный autoexec.cfg: {e}"))?;
+        Ok("Удалён автогенерированный autoexec.cfg лаунчера".into())
+    } else {
+        Ok("Сохранён пользовательский autoexec.cfg".into())
+    }
+}
+
 /// Запускает игру выбранным способом.
 pub fn launch(s: &Settings) -> Result<String, String> {
     launch_with_extra(s, &[])
@@ -136,11 +177,17 @@ pub fn launch_with_extra(s: &Settings, extra_args: &[&str]) -> Result<String, St
             };
 
             if let Some(exe) = exe_opt.filter(|p| p.is_file()) {
-                Command::new(&exe)
-                    .arg("-applaunch")
+                let mut cmd = Command::new(&exe);
+                cmd.arg("-applaunch")
                     .arg(steam::APP_ID)
-                    .args(&args)
-                    .spawn()
+                    .args(&args);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                cmd.spawn()
                     .map_err(|e| format!("Не удалось запустить Steam: {e}"))?;
                 Ok("Запуск через Steam… Игра откроется через несколько секунд".into())
             } else {
@@ -214,8 +261,10 @@ mod tests {
             fs::set_permissions(p, perms).unwrap();
         }
 
-        let mut s = Settings::default();
-        s.game_path = root.display().to_string();
+        let mut s = Settings {
+            game_path: root.display().to_string(),
+            ..Default::default()
+        };
 
         // 1. Дефолтный пресет ShaurMeaw (Мой autoexec)
         let content_shaur = resolve_autoexec_content_in(&s, &ae_dir);
@@ -257,5 +306,44 @@ mod tests {
             build_steam_run_uri(&args),
             "steam://run/1422450//-novid%20+exec%20my%20file"
         );
+    }
+
+    #[test]
+    fn test_reset_autoexec_to_valve_restores_backup_or_removes_generated() {
+        let root = std::env::temp_dir().join(format!(
+            "shaurmeaw_reset_ae_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = root.join("game").join("bin").join("win64");
+        let cfg_dir = steam::cfg_dir(&root);
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(bin_dir.join("deadlock.exe"), b"").unwrap();
+
+        let autoexec = cfg_dir.join("autoexec.cfg");
+        fs::write(&autoexec, format!("{MARKER}\nfps_max 240\n")).unwrap();
+        let msg = reset_autoexec_to_valve(&root).unwrap();
+        assert!(msg.contains("Удалён"));
+        assert!(!autoexec.exists());
+
+        // Если был пользовательский autoexec без маркера — не удаляем его
+        fs::write(&autoexec, "volume 0.5\n").unwrap();
+        let msg_custom = reset_autoexec_to_valve(&root).unwrap();
+        assert!(msg_custom.contains("пользовательский"));
+        assert!(autoexec.is_file());
+
+        // Если есть .bak — восстанавливаем оригинал из бэкапа
+        let bak = cfg_dir.join("autoexec.cfg.bak");
+        fs::write(&bak, "sensitivity 1.8\n").unwrap();
+        fs::write(&autoexec, format!("{MARKER}\nfps_max 144\n")).unwrap();
+        let msg_bak = reset_autoexec_to_valve(&root).unwrap();
+        assert!(msg_bak.contains("восстановлен"));
+        assert_eq!(fs::read_to_string(&autoexec).unwrap(), "sensitivity 1.8\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

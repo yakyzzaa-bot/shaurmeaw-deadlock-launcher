@@ -1,8 +1,8 @@
 "video.cfg"
 {
 	"Version"		"20"
-	"VendorID"		"4318"
-	"DeviceID"		"8644"
+	"VendorID"		"0"
+	"DeviceID"		"0"
 	"setting.cpu_level"		"1"
 	"setting.mem_level"		"2"
 	"setting.gpu_mem_level"		"1"

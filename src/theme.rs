@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use eframe::egui::cache::{ComputerMut, FrameCache};
 use eframe::egui::emath::easing;
 use eframe::egui::epaint::{CornerRadius, PathShape, PathStroke, RectShape, StrokeKind};
 use eframe::egui::{
@@ -242,13 +241,8 @@ pub fn setup_fonts_and_style(ctx: &egui::Context, theme: Theme) {
             .push("win_serif".to_owned());
         has_serif = true;
     }
-    if !has_serif && has_proportional {
-        fonts
-            .families
-            .entry(serif_family())
-            .or_default()
-            .push("win_proportional".to_owned());
-    } else if has_serif && has_proportional {
+    if has_proportional {
+        let _ = has_serif;
         fonts
             .families
             .entry(serif_family())
@@ -1548,22 +1542,19 @@ pub enum HighlightMode {
     Cfg,
 }
 
-#[derive(Default)]
-pub struct VdfHighlighter;
-
-impl<'a> ComputerMut<(&'a str, u32), egui::text::LayoutJob> for VdfHighlighter {
-    fn compute(&mut self, (code, size_bits): (&'a str, u32)) -> egui::text::LayoutJob {
-        highlight_vdf(code, f32::from_bits(size_bits))
+#[inline]
+fn format_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    if n == 0 {
+        buf[19] = b'0';
+        return std::str::from_utf8(&buf[19..]).unwrap_or("0");
     }
-}
-
-#[derive(Default)]
-pub struct CfgHighlighter;
-
-impl<'a> ComputerMut<(&'a str, u32), egui::text::LayoutJob> for CfgHighlighter {
-    fn compute(&mut self, (code, size_bits): (&'a str, u32)) -> egui::text::LayoutJob {
-        highlight_cfg(code, f32::from_bits(size_bits))
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
     }
+    std::str::from_utf8(&buf[idx..]).unwrap_or("")
 }
 
 fn split_line_ending(line: &str) -> (&str, &str) {
@@ -1637,7 +1628,8 @@ pub fn highlight_vdf(code: &str, font_size: f32) -> egui::text::LayoutJob {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+                        let next_len = code_part[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        i += 1 + next_len;
                         continue;
                     }
                     if bytes[i] == b'"' {
@@ -1721,6 +1713,17 @@ pub fn highlight_cfg(code: &str, font_size: f32) -> egui::text::LayoutJob {
                 let start = i;
                 i += 1;
                 while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        // Пропускаем escape-символ целиком (с учётом многобайтного UTF-8).
+                        i += 1;
+                        if i < bytes.len() {
+                            i += 1;
+                            while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
                     if bytes[i] == b'"' {
                         i += 1;
                         break;
@@ -1784,6 +1787,23 @@ pub struct ManuscriptGalleyCache {
     accent_rgb: [u8; 4],
     source_text: String,
     galley: Option<Arc<egui::Galley>>,
+}
+
+impl ManuscriptGalleyCache {
+    /// Освобождает кэшированный `Galley` и буфер исходного текста из кучи при закрытии редактора или сворачивании.
+    pub fn shrink(&mut self) {
+        self.mode = None;
+        self.font_bits = 0;
+        self.search_sig = 0;
+        self.accent_rgb = [0; 4];
+        self.source_text = String::new();
+        self.galley = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.galley.is_some() || !self.source_text.is_empty()
+    }
 }
 
 /// Дополнительные опции шапки и статусов редактора «Манускрипт».
@@ -2117,16 +2137,8 @@ pub fn code_editor_manuscript(
                 }
             }
             let mut job = match mode {
-                HighlightMode::Vdf => ui.ctx().memory_mut(|mem| {
-                    mem.caches
-                        .cache::<FrameCache<egui::text::LayoutJob, VdfHighlighter>>()
-                        .get((string, bits))
-                }),
-                HighlightMode::Cfg => ui.ctx().memory_mut(|mem| {
-                    mem.caches
-                        .cache::<FrameCache<egui::text::LayoutJob, CfgHighlighter>>()
-                        .get((string, bits))
-                }),
+                HighlightMode::Vdf => highlight_vdf(string, font_size),
+                HighlightMode::Cfg => highlight_cfg(string, font_size),
             };
             // Без переноса длинных строк: 1 логическая строка = 1 визуальная строка, с горизонтальным скроллом
             job.wrap.max_width = f32::INFINITY;
@@ -2254,9 +2266,10 @@ pub fn code_editor_manuscript(
                                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                             );
 
-                            // Отрисовка номеров строк строго O(видимых_строк)
+                            // Отрисовка номеров строк строго O(видимых_строк) без аллокаций в куче
                             let clip = ui.clip_rect();
                             let num_font = FontId::monospace((font_size - 1.5).max(9.5));
+                            let mut num_buf = [0u8; 20];
                             for (row_idx, placed_row) in te_out.galley.rows.iter().enumerate() {
                                 let local_r = placed_row.rect;
                                 let y_top = te_out.galley_pos.y + local_r.min.y;
@@ -2293,7 +2306,7 @@ pub fn code_editor_manuscript(
                                 ui.painter().text(
                                     pos2(full_gutter_rect.right() - 6.0, (y_top + y_bottom) * 0.5),
                                     egui::Align2::RIGHT_CENTER,
-                                    format!("{}", row_idx + 1),
+                                    format_usize_stack(row_idx + 1, &mut num_buf),
                                     num_font.clone(),
                                     num_color,
                                 );
@@ -2431,6 +2444,10 @@ mod tests {
         assert!(colors.contains(&BRASS), "Ожидался цвет скобок #D4A359");
         assert!(colors.contains(&BRASS_LIGHT), "Ожидался цвет ключей #E5B869");
         assert!(colors.contains(&SOUL_VALUE), "Ожидался цвет значений #48D1B5");
+
+        let utf8_escape = "\"Путь\" \"C:\\моды\\я\\конфиг\"\n";
+        let utf8_job = highlight_vdf(utf8_escape, 13.0);
+        assert_eq!(utf8_job.text, utf8_escape);
     }
 
     #[test]
@@ -2444,5 +2461,74 @@ mod tests {
         assert!(colors.contains(&BRASS_LIGHT));
         assert!(colors.contains(&SOUL_VALUE));
         assert!(colors.contains(&BRASS));
+    }
+
+    #[test]
+    fn test_cfg_highlighter_handles_escaped_quotes_and_backslashes() {
+        let line_escaped = "bind \"F1\" \"say \\\"hi\\\"\" // cmt\n";
+        let job1 = highlight_cfg(line_escaped, 13.0);
+        assert_eq!(job1.text, line_escaped);
+        let arg_sections: Vec<&str> = job1
+            .sections
+            .iter()
+            .filter(|s| s.format.color == SOUL_VALUE)
+            .map(|s| &job1.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(
+            arg_sections,
+            vec!["\"F1\"", "\"say \\\"hi\\\"\""],
+            "экранированные кавычки внутри строки не должны разрывать токен: {arg_sections:?}"
+        );
+
+        let line_even_bs = "bind \"F2\" \"dir\\\\\" // cmt2\n";
+        let job2 = highlight_cfg(line_even_bs, 13.0);
+        let comment_sections: Vec<&str> = job2
+            .sections
+            .iter()
+            .filter(|s| s.format.color == VDF_COMMENT)
+            .map(|s| &job2.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(comment_sections, vec!["// cmt2"]);
+    }
+
+    #[test]
+    fn test_format_usize_stack() {
+        let mut buf = [0u8; 20];
+        assert_eq!(format_usize_stack(0, &mut buf), "0");
+        assert_eq!(format_usize_stack(1, &mut buf), "1");
+        assert_eq!(format_usize_stack(42, &mut buf), "42");
+        assert_eq!(format_usize_stack(10_999, &mut buf), "10999");
+        assert_eq!(format_usize_stack(usize::MAX, &mut buf), usize::MAX.to_string());
+    }
+
+    #[test]
+    fn test_manuscript_galley_cache_shrink() {
+        let ctx = egui::Context::default();
+        let mut galley_opt = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            galley_opt = Some(ctx.fonts(|f| {
+                f.layout_no_wrap(
+                    "GameInfo {}".to_owned(),
+                    FontId::monospace(13.0),
+                    TEXT_CREAM,
+                )
+            }));
+        });
+        let mut cache = ManuscriptGalleyCache {
+            mode: Some(HighlightMode::Vdf),
+            font_bits: 13.0f32.to_bits(),
+            search_sig: 77,
+            accent_rgb: [1, 2, 3, 255],
+            source_text: "A".repeat(4096),
+            galley: galley_opt,
+        };
+
+        assert!(cache.galley.is_some());
+        cache.shrink();
+        assert!(cache.mode.is_none());
+        assert_eq!(cache.font_bits, 0);
+        assert_eq!(cache.search_sig, 0);
+        assert_eq!(cache.source_text.capacity(), 0);
+        assert!(cache.galley.is_none());
     }
 }

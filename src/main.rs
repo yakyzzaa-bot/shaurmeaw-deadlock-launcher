@@ -14,6 +14,8 @@ mod gameinfo_presets;
 mod gameinfo_sync;
 mod launcher;
 mod map_timers;
+mod pc_optimizer;
+mod security;
 mod settings;
 mod sfx;
 mod single_instance;
@@ -23,6 +25,8 @@ mod tools;
 mod tray;
 mod updater;
 mod video_presets;
+mod win32_util;
+mod win_http;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -123,8 +127,8 @@ fn fit_window_to_work_area(work_w: f32, work_h: f32) -> [f32; 2] {
     if work_w <= 100.0 || work_h <= 100.0 {
         return [1024.0, 680.0];
     }
-    let w = (work_w * 0.92).min(1080.0).max(640.0).min(work_w);
-    let h = (work_h * 0.90).min(720.0).max(440.0).min(work_h);
+    let w = (work_w * 0.92).clamp(640.0, 1080.0).min(work_w);
+    let h = (work_h * 0.90).clamp(440.0, 720.0).min(work_h);
     [w, h]
 }
 
@@ -268,11 +272,171 @@ fn load_and_resolve_settings() -> settings::Settings {
     s
 }
 
+pub(crate) fn dll_search_order_flags() -> u32 {
+    // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000) = APPLICATION_DIR | USER_DIRS | SYSTEM32:
+    // полностью исключает CWD и %PATH%, не блокируя легитимные AddDllDirectory у Shell/OpenGL/WinMM.
+    0x0000_1000
+}
+
+fn harden_dll_search_order() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+        }
+        let empty: [u16; 1] = [0];
+        unsafe {
+            let _ = SetDllDirectoryW(empty.as_ptr());
+        }
+        if let Some(k32) = win32_util::LoadedModule::load_system32("kernel32.dll") {
+            if let Some(proc_ptr) = k32.get_proc(b"SetDefaultDllDirectories\0") {
+                type SetDefaultDllDirectoriesFn = unsafe extern "system" fn(u32) -> i32;
+                let set_default = unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, SetDefaultDllDirectoriesFn>(
+                        proc_ptr,
+                    )
+                };
+                unsafe {
+                    let _ = set_default(dll_search_order_flags());
+                }
+            }
+        }
+    }
+}
+
+const POST_UPDATE_GUARD_MAX_ATTEMPTS: usize = 150;
+const POST_UPDATE_GUARD_STEP_MS: u64 = 100;
+const POST_UPDATE_WAIT_PARENT_MS: u32 = 12_000;
+
+fn parse_post_update_wait_pid<'a>(args: impl Iterator<Item = &'a str>) -> (bool, Option<u32>) {
+    let mut is_post = false;
+    let mut wait_pid: Option<u32> = None;
+    let mut expect_pid = false;
+
+    for arg in args {
+        if expect_pid {
+            expect_pid = false;
+            if let Ok(pid) = arg.trim().parse::<u32>() {
+                if pid > 0 {
+                    wait_pid = Some(pid);
+                }
+            }
+            continue;
+        }
+        if arg == "--post-update" {
+            is_post = true;
+        } else if arg == "--wait-pid" {
+            expect_pid = true;
+        } else if let Some(val) = arg.strip_prefix("--wait-pid=") {
+            if let Ok(pid) = val.trim().parse::<u32>() {
+                if pid > 0 {
+                    wait_pid = Some(pid);
+                }
+            }
+        }
+    }
+
+    (is_post, wait_pid)
+}
+
+fn acquire_post_update_guard_with<T, W, A, S>(
+    is_post_update: bool,
+    wait_pid: Option<u32>,
+    mut wait_parent: W,
+    mut try_acquire: A,
+    mut sleep_step: S,
+) -> Option<T>
+where
+    W: FnMut(u32),
+    A: FnMut() -> Option<T>,
+    S: FnMut(std::time::Duration),
+{
+    let mut guard = try_acquire();
+    if guard.is_none() && is_post_update {
+        if let Some(pid) = wait_pid {
+            wait_parent(pid);
+            guard = try_acquire();
+        }
+        if guard.is_none() {
+            for _ in 0..POST_UPDATE_GUARD_MAX_ATTEMPTS {
+                sleep_step(std::time::Duration::from_millis(POST_UPDATE_GUARD_STEP_MS));
+                guard = try_acquire();
+                if guard.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    guard
+}
+
+fn format_startup_graphics_error(errors: &[String], log_path: Option<&Path>) -> String {
+    let details = errors.join("\n");
+    let has_sw_or_shader_err = errors.iter().any(|e| {
+        let low = e.to_ascii_lowercase();
+        e.contains("программный")
+            || low.contains("opengl 1.1")
+            || low.contains("shader")
+            || low.contains("glsl")
+            || low.contains("gdi")
+            || low.contains("wgl")
+            || low.contains("pixel format")
+    });
+
+    let mut msg = format!(
+        "Не удалось открыть окно ShaurMeaw ни через один графический режим (OpenGL / Gl120 / программный):\n\n{details}"
+    );
+    if has_sw_or_shader_err {
+        msg.push_str(
+            "\n\nПричина: системный рендер Microsoft GDI Generic в Windows поддерживает только OpenGL 1.1 без видеодрайвера и не может компилировать шейдеры современного интерфейса (OpenGL 2.0+ / GLSL).",
+        );
+    }
+    msg.push_str(
+        "\n\nРекомендации:\n1. Установите или обновите драйвер видеокарты (NVIDIA / AMD / Intel) для аппаратного OpenGL 2.0+.\n2. Попробуйте запуск с ключом: ShaurMeaw.exe --gl120 (или --software при наличии программного OpenGL-рендера).",
+    );
+    if let Some(p) = log_path {
+        msg.push_str(&format!("\n\nПодробный лог:\n{}", p.display()));
+    }
+    msg
+}
+
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\ShaurMeaw_DeadlockLauncher_SingleInstance_v1";
+
+fn validate_cli_play_paths_flags(
+    mode: settings::LaunchMode,
+    steam_ok: bool,
+    game_ok: bool,
+) -> Result<(), String> {
+    if !game_ok {
+        return Err(
+            "Папка Deadlock не найдена или не содержит исполняемый файл игры.\nОткройте лаунчер и укажите правильный путь во вкладке «Пути»."
+                .to_owned(),
+        );
+    }
+    if mode == settings::LaunchMode::Steam && !steam_ok {
+        return Err(
+            "Папка Steam не найдена или невалидна для режима запуска через Steam.\nОткройте лаунчер и укажите путь во вкладке «Пути»."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_cli_play_paths(s: &settings::Settings) -> Result<(), String> {
+    let steam_ok = !s.steam_path.trim().is_empty() && steam::is_valid_steam_dir(Path::new(&s.steam_path));
+    let game_ok = !s.game_path.trim().is_empty() && steam::is_valid_game_dir(Path::new(&s.game_path));
+    validate_cli_play_paths_flags(s.launch_mode, steam_ok, game_ok)
+}
+
 fn main() {
+    harden_dll_search_order();
     install_panic_hook();
-    updater::cleanup_old_binary();
 
     if std::env::args().any(|a| a == "--sync-gameinfo") {
+        if !single_instance::SingleInstanceGuard::is_active(SINGLE_INSTANCE_MUTEX) {
+            updater::cleanup_old_binary();
+        }
         SILENT_MODE.store(true, Ordering::Relaxed);
         gameinfo_presets::ensure_default_presets();
         let s = load_and_resolve_settings();
@@ -281,7 +445,17 @@ fn main() {
     }
 
     if std::env::args().any(|a| a == "--play") {
+        if !single_instance::SingleInstanceGuard::is_active(SINGLE_INSTANCE_MUTEX) {
+            updater::cleanup_old_binary();
+        }
         let s = load_and_resolve_settings();
+        if let Err(e) = validate_cli_play_paths(&s) {
+            show_error_dialog(&e);
+            std::process::exit(1);
+        }
+        if s.discord_rpc.enabled && s.discord_rpc.auto_condebug && !tools::is_steam_running() {
+            let _ = steam::patch_localconfigs_with_condebug(Path::new(&s.steam_path));
+        }
 
         if s.gameinfo.enabled && s.gameinfo.rebuild_before_launch {
             gameinfo_presets::ensure_default_presets();
@@ -319,18 +493,24 @@ fn main() {
         return;
     }
 
-    let is_post_update = std::env::args().any(|a| a == "--post-update");
-    let mutex_name = "Local\\ShaurMeaw_DeadlockLauncher_SingleInstance_v1";
-    let mut single_guard = single_instance::SingleInstanceGuard::acquire(mutex_name);
-    if single_guard.is_none() && is_post_update {
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            single_guard = single_instance::SingleInstanceGuard::acquire(mutex_name);
-            if single_guard.is_some() {
-                break;
+    let (is_post_update, wait_pid) =
+        parse_post_update_wait_pid(std::env::args().skip(1).collect::<Vec<_>>().iter().map(String::as_str));
+    let single_guard = acquire_post_update_guard_with(
+        is_post_update,
+        wait_pid,
+        |pid| {
+            #[cfg(windows)]
+            {
+                let _ = win32_util::wait_pid_exit(pid, POST_UPDATE_WAIT_PARENT_MS);
             }
-        }
-    }
+            #[cfg(not(windows))]
+            {
+                let _ = pid;
+            }
+        },
+        || single_instance::SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX),
+        std::thread::sleep,
+    );
     let _single_instance = match single_guard {
         Some(guard) => guard,
         None => {
@@ -339,8 +519,10 @@ fn main() {
         }
     };
 
+    let mut initial_settings = Some(settings::Settings::load());
+
     let icon = egui::IconData {
-        rgba: embedded::icon_128_rgba().to_vec(),
+        rgba: embedded::icon_128_rgba(),
         width: 128,
         height: 128,
     };
@@ -393,12 +575,19 @@ fn main() {
             }
         }
 
+        let mut preloaded = initial_settings.take();
         match eframe::run_native(
             "ShaurMeaw",
             options,
-            Box::new(|cc| Ok(Box::new(app::LauncherApp::new(cc)))),
+            Box::new(move |cc| {
+                let s = preloaded.take().unwrap_or_else(settings::Settings::load);
+                Ok(Box::new(app::LauncherApp::new(cc, s)))
+            }),
         ) {
-            Ok(()) => return,
+            Ok(()) => {
+                drop(_single_instance);
+                return;
+            }
             Err(e) => errors.push(format!("{}: {e}", attempt.label)),
         }
     }
@@ -408,12 +597,7 @@ fn main() {
         "Не удалось инициализировать ни один графический бэкенд:\n{details}"
     ));
 
-    let mut msg = format!(
-        "Не удалось открыть окно ShaurMeaw ни через один графический режим (OpenGL / Gl120 / программный):\n\n{details}\n\nРекомендации:\n1. Обновите драйвер видеокарты.\n2. Попробуйте запуск с ключом: ShaurMeaw.exe --software или --gl120"
-    );
-    if let Some(p) = log_path {
-        msg.push_str(&format!("\n\nПодробный лог:\n{}", p.display()));
-    }
+    let msg = format_startup_graphics_error(&errors, log_path.as_deref());
     show_error_dialog(&msg);
     std::process::exit(1);
 }
@@ -471,5 +655,95 @@ mod tests {
                 RendererMode::GlowSw,
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_post_update_wait_pid_and_extended_retry_cycle() {
+        assert_eq!(
+            parse_post_update_wait_pid(["--post-update", "--wait-pid", "9876"].into_iter()),
+            (true, Some(9876))
+        );
+        assert_eq!(
+            parse_post_update_wait_pid(["--post-update", "--wait-pid=4321"].into_iter()),
+            (true, Some(4321))
+        );
+        assert_eq!(
+            parse_post_update_wait_pid(["--post-update", "--wait-pid", "0"].into_iter()),
+            (true, None)
+        );
+        assert_eq!(
+            parse_post_update_wait_pid(["--wait-pid", "abc", "--post-update"].into_iter()),
+            (true, None)
+        );
+
+        let mut waited_for: Option<u32> = None;
+        let mut attempts = 0usize;
+        let guard = acquire_post_update_guard_with(
+            true,
+            Some(9876),
+            |pid| {
+                waited_for = Some(pid);
+            },
+            || {
+                attempts += 1;
+                (attempts >= 50).then_some(())
+            },
+            |_| {},
+        );
+        assert_eq!(waited_for, Some(9876));
+        assert!(guard.is_some(), "post-update должен дождаться освобождения мьютекса > 3с");
+    }
+
+    #[test]
+    fn test_startup_graphics_error_explains_gdi_opengl_11_on_software_failure() {
+        let errs = vec![
+            "OpenGL (аппаратный): pixel format error".to_owned(),
+            "OpenGL (совместимый Gl120): WGL failed".to_owned(),
+            "OpenGL (программный): OpenGL 1.1 is not supported for shaders".to_owned(),
+        ];
+        let msg = format_startup_graphics_error(&errs, None);
+        assert!(
+            msg.contains("OpenGL 1.1") && msg.contains("GDI"),
+            "сообщение должно объяснять системный Microsoft GDI OpenGL 1.1: {msg}"
+        );
+        assert!(msg.contains("драйвер"));
+    }
+
+    #[test]
+    fn test_validate_cli_play_paths_rejects_missing_game_or_steam() {
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Steam, false, false).is_err());
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Steam, false, true).is_err());
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Steam, true, false).is_err());
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Steam, true, true).is_ok());
+
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Direct, false, false).is_err());
+        assert!(validate_cli_play_paths_flags(settings::LaunchMode::Direct, false, true).is_ok());
+    }
+
+    #[test]
+    fn test_dll_search_order_flags_use_default_dirs_without_cwd() {
+        let flags = dll_search_order_flags();
+        assert_eq!(
+            flags, 0x0000_1000,
+            "должен использоваться LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000) без CWD/%PATH%"
+        );
+        #[cfg(windows)]
+        {
+            let k32 = crate::win32_util::LoadedModule::load_system32("kernel32.dll")
+                .expect("kernel32.dll должна загружаться из System32");
+            assert!(
+                k32.get_proc(b"SetDefaultDllDirectories\0").is_some(),
+                "SetDefaultDllDirectories должна резолвиться из kernel32.dll"
+            );
+            harden_dll_search_order();
+            assert!(
+                crate::win32_util::LoadedModule::load_system32("opengl32.dll").is_some(),
+                "opengl32.dll должен загружаться при активном SetDefaultDllDirectories(0x1000)"
+            );
+            assert!(
+                crate::win32_util::LoadedModule::load_system32("winmm.dll").is_some(),
+                "winmm.dll должен загружаться при активном SetDefaultDllDirectories(0x1000)"
+            );
+        }
     }
 }

@@ -368,16 +368,28 @@ impl Default for GameInfoConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_discord_activity_name() -> String {
+    "ShaurLock".to_owned()
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct DiscordRpcConfig {
     pub enabled: bool,
+    #[serde(default, with = "crate::security::serde_dpapi_string")]
     pub client_id: String,
+    #[serde(default = "default_discord_activity_name")]
+    pub activity_name: String,
     pub auto_condebug: bool,
     pub show_hero: bool,
     pub show_steam_name: bool,
     pub show_hero_icon: bool,
     pub hero_as_large_icon: bool,
+    #[serde(default, with = "crate::security::serde_dpapi_string")]
     pub app_icon_url: String,
     pub show_timer: bool,
     #[serde(rename = "show_preset_v2", default)]
@@ -389,6 +401,7 @@ impl Default for DiscordRpcConfig {
         Self {
             enabled: true,
             client_id: String::new(),
+            activity_name: default_discord_activity_name(),
             auto_condebug: true,
             show_hero: true,
             show_steam_name: true,
@@ -443,6 +456,9 @@ pub struct Settings {
     pub boost_timer_1ms: bool,
     /// Автоматически включать схему питания «Высокая производительность» на время матча
     pub boost_power_plan: bool,
+    /// Ставить на паузу живые обои Wallpaper Engine на время матча Deadlock
+    #[serde(default = "default_true")]
+    pub pause_wallpaper_on_game: bool,
     /// Снимать CPU 0 с процесса Deadlock (только при >= 6 потоках ЦП)
     pub boost_disable_cpu0: bool,
     pub nojoy: bool,
@@ -521,6 +537,7 @@ impl Default for Settings {
             auto_clean_console_log: true,
             boost_timer_1ms: true,
             boost_power_plan: true,
+            pause_wallpaper_on_game: true,
             boost_disable_cpu0: false,
             nojoy: true,
             render_api: RenderApi::Default,
@@ -696,8 +713,18 @@ impl Settings {
         Self::app_dir().join("crash.log")
     }
 
-    fn copy_dir_recursive_missing(src: &Path, dst: &Path) -> Result<(), String> {
-        if !src.is_dir() {
+    fn copy_dir_recursive_missing(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+        if depth > 8
+            || !src.exists()
+            || crate::fs_safe::is_path_reparse_or_symlink(src)
+            || crate::fs_safe::is_path_reparse_or_symlink(dst)
+        {
+            return Ok(());
+        }
+        let Ok(src_meta) = std::fs::symlink_metadata(src) else {
+            return Ok(());
+        };
+        if !src_meta.is_dir() {
             return Ok(());
         }
         std::fs::create_dir_all(dst)
@@ -707,9 +734,17 @@ impl Settings {
         for entry in entries.flatten() {
             let src_path = entry.path();
             let dst_path = dst.join(entry.file_name());
-            if src_path.is_dir() {
-                Self::copy_dir_recursive_missing(&src_path, &dst_path)?;
-            } else if src_path.is_file() && !dst_path.exists() {
+            if crate::fs_safe::is_path_reparse_or_symlink(&src_path)
+                || crate::fs_safe::is_path_reparse_or_symlink(&dst_path)
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                Self::copy_dir_recursive_missing(&src_path, &dst_path, depth + 1)?;
+            } else if meta.is_file() && !dst_path.exists() {
                 std::fs::copy(&src_path, &dst_path).map_err(|e| {
                     format!(
                         "Не удалось скопировать {} -> {}: {e}",
@@ -723,7 +758,11 @@ impl Settings {
     }
 
     fn copy_user_data_between(src_root: &Path, dst_root: &Path) -> Result<(), String> {
-        if src_root == dst_root || !src_root.exists() {
+        if src_root == dst_root
+            || !src_root.exists()
+            || crate::fs_safe::is_path_reparse_or_symlink(src_root)
+            || crate::fs_safe::is_path_reparse_or_symlink(dst_root)
+        {
             return Ok(());
         }
         std::fs::create_dir_all(dst_root)
@@ -732,14 +771,22 @@ impl Settings {
         for file_name in ["settings.json", "gameinfo_state.json"] {
             let src_file = src_root.join(file_name);
             let dst_file = dst_root.join(file_name);
-            if src_file.is_file() && !dst_file.exists() {
+            if !crate::fs_safe::is_path_reparse_or_symlink(&src_file)
+                && !crate::fs_safe::is_path_reparse_or_symlink(&dst_file)
+                && src_file.is_file()
+                && !dst_file.exists()
+            {
                 std::fs::copy(&src_file, &dst_file).map_err(|e| {
                     format!("Не удалось перенести {file_name}: {e}")
                 })?;
             }
         }
         for dir_name in ["presets", "autoexec_presets", "video_presets", "profiles", "backups"] {
-            Self::copy_dir_recursive_missing(&src_root.join(dir_name), &dst_root.join(dir_name))?;
+            Self::copy_dir_recursive_missing(
+                &src_root.join(dir_name),
+                &dst_root.join(dir_name),
+                0,
+            )?;
         }
         Ok(())
     }
@@ -838,9 +885,11 @@ impl Settings {
         Self::app_dir().join("gameinfo_state.json")
     }
 
-    fn load_from_path(path: &Path) -> Option<Self> {
-        let text = crate::fs_safe::read_text_lossy_with_retry(path).ok()?;
-        match serde_json::from_str(&text) {
+    pub(crate) fn load_from_path(path: &Path) -> Option<Self> {
+        let mut text = crate::fs_safe::read_text_lossy_with_retry(path).ok()?;
+        let res = serde_json::from_str(&text);
+        zeroize::Zeroize::zeroize(&mut text);
+        match res {
             Ok(parsed) => Some(parsed),
             Err(_) => {
                 let mut os = path.as_os_str().to_os_string();
@@ -854,9 +903,18 @@ impl Settings {
         }
     }
 
-    fn save_to_path(path: &Path, settings: &Self) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        crate::fs_safe::atomic_write_with_retry(path, json.as_bytes()).map_err(|e| e.to_string())
+    pub(crate) fn save_to_path(path: &Path, settings: &Self) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "Некорректный путь к файлу настроек".to_owned())?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let safe_path = crate::fs_safe::ensure_safe_path_within(path, parent)?;
+        let mut json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        let write_res = crate::fs_safe::atomic_write_with_retry(&safe_path, json.as_bytes())
+            .map_err(|e| e.to_string());
+        zeroize::Zeroize::zeroize(&mut json);
+        write_res
     }
 
     pub fn load() -> Self {
@@ -924,6 +982,7 @@ impl Settings {
                 self.auto_clean_console_log = true;
                 self.boost_timer_1ms = true;
                 self.boost_power_plan = true;
+                self.pause_wallpaper_on_game = true;
                 self.low_latency_mode = 2;
                 self.low_latency_sleep_after_tick = true;
                 self.optimize_network = true;
@@ -942,6 +1001,7 @@ impl Settings {
                 self.auto_clean_console_log = true;
                 self.boost_timer_1ms = true;
                 self.boost_power_plan = true;
+                self.pause_wallpaper_on_game = true;
                 self.boost_disable_cpu0 = false;
                 self.low_latency_mode = 1;
                 self.low_latency_sleep_after_tick = true;
@@ -955,6 +1015,7 @@ impl Settings {
                 self.apply_preset(Preset::Quality);
                 self.boost_timer_1ms = false;
                 self.boost_power_plan = false;
+                self.pause_wallpaper_on_game = false;
                 self.boost_disable_cpu0 = false;
                 self.low_latency_mode = 0;
                 self.low_latency_sleep_after_tick = false;
@@ -1067,6 +1128,7 @@ mod tests {
         assert!(loaded.auto_clean_console_log);
         assert!(loaded.boost_timer_1ms);
         assert!(loaded.boost_power_plan);
+        assert!(loaded.pause_wallpaper_on_game);
         assert!(!loaded.boost_disable_cpu0);
         assert_eq!(loaded.low_latency_mode, 1);
         assert!(loaded.low_latency_sleep_after_tick);
@@ -1084,6 +1146,7 @@ mod tests {
         assert_eq!(prof.low_latency_mode, 0);
         assert!(!prof.boost_timer_1ms && !prof.boost_power_plan && !prof.optimize_network);
         assert!(loaded.discord_rpc.enabled);
+        assert_eq!(loaded.discord_rpc.activity_name, "ShaurLock");
         assert!(loaded.discord_rpc.auto_condebug);
         assert!(loaded.discord_rpc.show_hero);
         assert!(loaded.discord_rpc.show_steam_name);
@@ -1109,8 +1172,10 @@ mod tests {
         ));
         let path = root.join("settings.json");
 
-        let mut s = Settings::default();
-        s.fps_max = 180;
+        let s = Settings {
+            fps_max: 180,
+            ..Default::default()
+        };
         Settings::save_to_path(&path, &s).unwrap();
         assert!(path.is_file());
         assert!(!root.join("settings.json.tmp").exists());

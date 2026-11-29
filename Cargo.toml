@@ -1,6 +1,6 @@
 [package]
 name = "deadlock-launcher"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "ShaurMeaw — кастомный лаунчер для Deadlock"
 
@@ -19,19 +19,21 @@ crossbeam-channel = { version = "0.5", default-features = false, features = ["st
 log = { version = "0.4", default-features = false, features = ["release_max_level_off"] }
 tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
 semver = "1.0"
-ureq = { version = "2.10", features = ["json"] }
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [build-dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = { version = "0.55", default-features = false }
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
 panic = "abort"
 
 [profile.release.package.libmimalloc-sys]

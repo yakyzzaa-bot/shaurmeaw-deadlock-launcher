@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::game_booster::{self, wait_event_or_dirs, WaitOutcome, WinEvent};
+use crate::game_booster::{self, WinEvent};
 use crate::settings::Settings;
 use crate::steam;
 
@@ -45,6 +45,7 @@ pub struct ProcessMonitor {
     boost_timer_1ms: Arc<AtomicBool>,
     boost_power_plan: Arc<AtomicBool>,
     boost_disable_cpu0: Arc<AtomicBool>,
+    pause_wallpaper: Arc<AtomicBool>,
     auto_english_layout: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     wake: Option<Arc<WinEvent>>,
@@ -68,6 +69,7 @@ impl ProcessMonitor {
         let boost_timer_1ms = Arc::new(AtomicBool::new(initial.boost_timer_1ms));
         let boost_power_plan = Arc::new(AtomicBool::new(initial.boost_power_plan));
         let boost_disable_cpu0 = Arc::new(AtomicBool::new(initial.boost_disable_cpu0));
+        let pause_wallpaper = Arc::new(AtomicBool::new(initial.pause_wallpaper_on_game));
         let auto_english_layout = Arc::new(AtomicBool::new(initial.auto_english_layout));
         let shutdown = Arc::new(AtomicBool::new(false));
         let wake = WinEvent::new().map(Arc::new);
@@ -82,6 +84,7 @@ impl ProcessMonitor {
         let timer_flag = Arc::clone(&boost_timer_1ms);
         let power_flag = Arc::clone(&boost_power_plan);
         let cpu0_flag = Arc::clone(&boost_disable_cpu0);
+        let wp_flag = Arc::clone(&pause_wallpaper);
         let en_flag = Arc::clone(&auto_english_layout);
         let min_flag = Arc::clone(&window_minimized);
         let stop_flag = Arc::clone(&shutdown);
@@ -89,55 +92,56 @@ impl ProcessMonitor {
 
         let worker = std::thread::Builder::new()
             .name("shaurmeaw-procs".to_owned())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let mut prev_steam = false;
                 let mut prev_game = false;
-                let mut cached_steam_pid = 0u32;
-                let mut cached_game_pid = 0u32;
+                let mut cached_steam_ident: Option<crate::win32_util::ProcessIdentity> = None;
+                let mut cached_game_ident: Option<crate::win32_util::ProcessIdentity> = None;
+                let mut last_steam_rescan = Instant::now() - Duration::from_secs(10);
                 let mut last_boosted_pid = 0u32;
                 let mut last_affinity_pid = 0u32;
-                let mut power_checked_pid = 0u32;
                 let mut layout_switched_pid = 0u32;
-                let mut prev_want_power = false;
+                let mut session_boost = crate::pc_optimizer::GameSessionBoost::new();
 
                 loop {
                     if stop_flag.load(Ordering::Relaxed) {
                         if last_affinity_pid != 0 {
                             let _ = game_booster::restore_process_affinity(last_affinity_pid);
                         }
-                        game_booster::restore_all_runtime_boosts();
+                        let _ = game_booster::restore_launcher_priority();
+                        session_boost.restore_all();
                         break;
                     }
 
-                    let (steam, pid_opt) =
-                        check_pids_or_scan(&mut cached_steam_pid, &mut cached_game_pid);
+                    let (steam, pid_opt) = check_pids_or_scan(
+                        &mut cached_steam_ident,
+                        &mut cached_game_ident,
+                        &mut last_steam_rescan,
+                    );
                     let game = pid_opt.is_some();
                     let pid = pid_opt.unwrap_or(0);
                     let want_boost = prio_flag.load(Ordering::Relaxed);
                     let want_timer = timer_flag.load(Ordering::Relaxed);
                     let want_power = power_flag.load(Ordering::Relaxed);
                     let want_no_cpu0 = cpu0_flag.load(Ordering::Relaxed);
+                    let want_wp = wp_flag.load(Ordering::Relaxed);
 
                     let mut boost_changed = false;
                     if pid == 0 {
                         layout_switched_pid = 0;
                         if last_boosted_pid != 0
                             || last_affinity_pid != 0
-                            || power_checked_pid != 0
                             || game_booster::is_launcher_throttled()
-                            || game_booster::is_high_res_timer_active()
-                            || game_booster::is_power_plan_boosted()
+                            || session_boost.is_any_active()
                         {
                             last_boosted_pid = 0;
                             last_affinity_pid = 0;
-                            power_checked_pid = 0;
-                            prev_want_power = false;
                             boost_flag.store(0, Ordering::Relaxed);
                             affinity_flag.store(0, Ordering::Relaxed);
-                            game_booster::restore_all_runtime_boosts();
+                            let _ = game_booster::restore_launcher_priority();
+                            session_boost.restore_all();
                             boost_changed = true;
-                        } else {
-                            prev_want_power = false;
                         }
                     } else {
                         if want_boost {
@@ -160,34 +164,9 @@ impl ProcessMonitor {
                             boost_changed = true;
                         }
 
-                        if want_timer {
-                            if !game_booster::is_high_res_timer_active()
-                                && game_booster::enable_high_res_timer()
-                            {
-                                boost_changed = true;
-                            }
-                        } else if game_booster::is_high_res_timer_active() {
-                            game_booster::disable_high_res_timer();
+                        if session_boost.sync_for_game(pid, want_power, want_timer, want_wp) {
                             boost_changed = true;
                         }
-
-                        if want_power {
-                            if power_checked_pid != pid || !prev_want_power {
-                                let before_power = game_booster::is_power_plan_boosted();
-                                let _ = game_booster::enable_high_perf_power_plan();
-                                power_checked_pid = pid;
-                                if game_booster::is_power_plan_boosted() != before_power {
-                                    boost_changed = true;
-                                }
-                            }
-                        } else {
-                            power_checked_pid = 0;
-                            if game_booster::is_power_plan_boosted() {
-                                let _ = game_booster::restore_power_plan();
-                                boost_changed = true;
-                            }
-                        }
-                        prev_want_power = want_power;
 
                         if want_no_cpu0 {
                             if pid != last_affinity_pid
@@ -241,25 +220,26 @@ impl ProcessMonitor {
                         if last_affinity_pid != 0 {
                             let _ = game_booster::restore_process_affinity(last_affinity_pid);
                         }
-                        game_booster::restore_all_runtime_boosts();
+                        let _ = game_booster::restore_launcher_priority();
+                        session_boost.restore_all();
                         break;
                     }
 
-                    // Адаптивный сон: 3 с во время матча (O(1) PID check), 4 с в простое, 6 с при свёрнутом окне
-                    let sleep_ms = if game {
-                        3000
-                    } else if min_flag.load(Ordering::Relaxed) {
-                        6000
-                    } else {
-                        4000
-                    };
-                    if let Some(ref ev) = wake_bg {
-                        if matches!(wait_event_or_dirs(ev, &[], sleep_ms), WaitOutcome::Error) {
-                            std::thread::sleep(Duration::from_millis(u64::from(sleep_ms)));
+                    // Событийное ожидание завершения игры (OpenProcess SYNCHRONIZE + WaitForMultipleObjects)
+                    // с graceful fallback на поллинг при ERROR_ACCESS_DENIED и мгновенным выходом по wake.
+                    let (timeout_ms, fallback_poll_ms) = if pid != 0 {
+                        if en_flag.load(Ordering::Relaxed) && layout_switched_pid != pid {
+                            (2000u32, 2000u32)
+                        } else {
+                            (15000u32, 3000u32)
                         }
+                    } else if min_flag.load(Ordering::Relaxed) {
+                        let t = if steam { 6000u32 } else { 15000u32 };
+                        (t, t)
                     } else {
-                        std::thread::sleep(Duration::from_millis(u64::from(sleep_ms)));
-                    }
+                        (4000u32, 4000u32)
+                    };
+                    wait_monitor_tick(wake_bg.as_deref(), cached_game_ident, timeout_ms, fallback_poll_ms);
                 }
             })
             .ok();
@@ -275,6 +255,7 @@ impl ProcessMonitor {
             boost_timer_1ms,
             boost_power_plan,
             boost_disable_cpu0,
+            pause_wallpaper,
             auto_english_layout,
             shutdown,
             wake,
@@ -289,12 +270,14 @@ impl ProcessMonitor {
         timer_1ms: bool,
         power_plan: bool,
         disable_cpu0: bool,
+        pause_wallpaper: bool,
     ) {
         self.auto_high_priority.store(auto_prio, Ordering::Relaxed);
         self.ram_trim_on_game.store(ram_trim, Ordering::Relaxed);
         self.boost_timer_1ms.store(timer_1ms, Ordering::Relaxed);
         self.boost_power_plan.store(power_plan, Ordering::Relaxed);
         self.boost_disable_cpu0.store(disable_cpu0, Ordering::Relaxed);
+        self.pause_wallpaper.store(pause_wallpaper, Ordering::Relaxed);
         if let Some(ref w) = self.wake {
             w.signal();
         }
@@ -346,7 +329,7 @@ impl ProcessMonitor {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        game_booster::restore_all_runtime_boosts();
+        let _ = game_booster::restore_launcher_priority();
     }
 }
 
@@ -359,180 +342,413 @@ impl Drop for ProcessMonitor {
 #[cfg(windows)]
 mod win_procs {
     use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
+    use std::time::{Duration, Instant};
 
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    use crate::game_booster::WinEvent;
+    use crate::win32_util::{
+        self, ProcessIdentity, TerminateOutcome, WinHandle, MAX_WAIT_HANDLES,
+        PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
 
-    #[repr(C)]
-    pub(super) struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
-    }
+    const GW_OWNER: u32 = 4;
+    const WM_CLOSE: u32 = 0x0010;
+    const STEAM_RESCAN_INTERVAL: Duration = Duration::from_secs(4);
 
-    #[link(name = "kernel32")]
+    #[link(name = "user32")]
     extern "system" {
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
-        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(h_wnd: *mut c_void) -> i32;
+        fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
 
-    struct WinHandle(*mut c_void);
-
-    impl WinHandle {
-        fn new(raw: *mut c_void) -> Option<Self> {
-            (!raw.is_null() && raw != INVALID_HANDLE_VALUE).then_some(Self(raw))
-        }
-    }
-
-    impl Drop for WinHandle {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    /// O(1)-проверка, жив ли процесс с данным PID без перебора всех процессов в системе.
-    pub(super) fn is_pid_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        unsafe {
-            let Some(h) = WinHandle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))
-            else {
-                return false;
-            };
-            let mut exit_code = 0u32;
-            GetExitCodeProcess(h.0, &raw mut exit_code) != 0 && exit_code == STILL_ACTIVE
-        }
-    }
-
-    /// O(tlen) zero-allocation сравнение UTF-16 имени (до NUL) с ASCII-строкой в нижнем регистре.
-    pub(super) fn eq_utf16_ascii(wide: &[u16], target_ascii_lower: &[u8]) -> bool {
-        let tlen = target_ascii_lower.len();
-        if wide.len() < tlen || wide.get(tlen).is_some_and(|&c| c != 0) {
-            return false;
-        }
-        wide[..tlen]
-            .iter()
-            .zip(target_ascii_lower)
-            .all(|(&w, &b)| w <= 0x7F && (w as u8).to_ascii_lowercase() == b)
-    }
-
-    /// Перебирает запущенные процессы через Toolhelp32 API; остановка при возврате `false` из `visitor`.
-    fn for_each_process(mut visitor: impl FnMut(&ProcessEntry32W) -> bool) -> bool {
-        unsafe {
-            let Some(snap) = WinHandle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
-            else {
-                return false;
-            };
-
-            let mut entry: ProcessEntry32W = zeroed();
-            entry.dw_size = size_of::<ProcessEntry32W>() as u32;
-
-            if Process32FirstW(snap.0, &mut entry) != 0 {
-                loop {
-                    if !visitor(&entry) || Process32NextW(snap.0, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Опрашивает процессы через Toolhelp32: возвращает `(steam_pid, deadlock_or_project8_pid)`.
-    pub(super) fn query_processes_pids() -> (Option<u32>, Option<u32>) {
+    /// Опрашивает процессы через Toolhelp32: возвращает `(steam_ident, deadlock_or_project8_ident)`.
+    fn query_processes_idents() -> (Option<ProcessIdentity>, Option<ProcessIdentity>) {
         let mut steam_pid: Option<u32> = None;
         let mut deadlock_pid: Option<u32> = None;
         let mut fallback_pid: Option<u32> = None;
 
-        for_each_process(|entry| {
-            if steam_pid.is_none() && eq_utf16_ascii(&entry.sz_exe_file, b"steam.exe") {
-                steam_pid = Some(entry.th32_process_id);
+        win32_util::for_each_process(|entry| {
+            let pid = entry.th32_process_id;
+            if pid == 0 {
+                return true;
+            }
+            if steam_pid.is_none() && win32_util::eq_utf16_ascii(&entry.sz_exe_file, b"steam.exe")
+            {
+                steam_pid = Some(pid);
             } else if deadlock_pid.is_none()
-                && eq_utf16_ascii(&entry.sz_exe_file, b"deadlock.exe")
+                && win32_util::eq_utf16_ascii(&entry.sz_exe_file, b"deadlock.exe")
             {
-                deadlock_pid = Some(entry.th32_process_id);
+                deadlock_pid = Some(pid);
             } else if fallback_pid.is_none()
-                && eq_utf16_ascii(&entry.sz_exe_file, b"project8.exe")
+                && win32_util::eq_utf16_ascii(&entry.sz_exe_file, b"project8.exe")
             {
-                fallback_pid = Some(entry.th32_process_id);
+                fallback_pid = Some(pid);
             }
             !(steam_pid.is_some() && deadlock_pid.is_some())
         });
 
-        (steam_pid, deadlock_pid.or(fallback_pid))
+        let to_ident = |pid: u32| ProcessIdentity {
+            pid,
+            creation_time: win32_util::query_process_creation_time(pid),
+        };
+        (
+            steam_pid.map(to_ident),
+            deadlock_pid.or(fallback_pid).map(to_ident),
+        )
     }
 
     /// Опрашивает процессы: `deadlock.exe` в приоритете и `project8.exe` как fallback.
     pub(super) fn query_processes() -> (bool, Option<u32>) {
-        let (steam_pid, game_pid) = query_processes_pids();
-        (steam_pid.is_some(), game_pid)
+        let (steam_ident, game_ident) = query_processes_idents();
+        (steam_ident.is_some(), game_ident.map(|g| g.pid))
     }
 
-    /// Пока игра запущена, проверяет её PID за O(1) без дорогого `CreateToolhelp32Snapshot`.
+    pub(super) fn should_rescan_steam(
+        steam_alive: bool,
+        last_rescan: Instant,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        !steam_alive && now.saturating_duration_since(last_rescan) >= interval
+    }
+
+    pub(super) fn should_post_wm_close_to_window(
+        is_visible: bool,
+        has_owner: bool,
+        win_pid: u32,
+        target_pids: &[u32],
+    ) -> bool {
+        is_visible && !has_owner && win_pid != 0 && target_pids.contains(&win_pid)
+    }
+
+    /// Пока игра запущена, проверяет её identity за O(1) без дорогого снимка,
+    /// периодически пересканируя `steam.exe`, если статус Steam потерялся.
     pub(super) fn check_pids_or_scan(
-        steam_pid: &mut u32,
-        game_pid: &mut u32,
+        steam_ident: &mut Option<ProcessIdentity>,
+        game_ident: &mut Option<ProcessIdentity>,
+        last_steam_rescan: &mut Instant,
     ) -> (bool, Option<u32>) {
-        if *game_pid != 0 && is_pid_alive(*game_pid) {
-            let steam_alive = *steam_pid != 0 && is_pid_alive(*steam_pid);
-            if !steam_alive {
-                *steam_pid = 0;
+        if let Some(gi) = *game_ident {
+            if win32_util::is_pid_identity_alive(gi, &[b"deadlock.exe", b"project8.exe"]) {
+                let mut steam_alive = steam_ident
+                    .is_some_and(|si| win32_util::is_pid_identity_alive(si, &[b"steam.exe"]));
+                if !steam_alive {
+                    *steam_ident = None;
+                    let now = Instant::now();
+                    if should_rescan_steam(false, *last_steam_rescan, now, STEAM_RESCAN_INTERVAL) {
+                        *last_steam_rescan = now;
+                        let (found_steam, _) = query_processes_idents();
+                        *steam_ident = found_steam;
+                        steam_alive = found_steam.is_some();
+                    }
+                }
+                return (steam_alive, Some(gi.pid));
             }
-            return (steam_alive, Some(*game_pid));
+            *game_ident = None;
         }
-        let (found_steam, found_game) = query_processes_pids();
-        *steam_pid = found_steam.unwrap_or(0);
-        *game_pid = found_game.unwrap_or(0);
-        (found_steam.is_some(), found_game)
+        let now = Instant::now();
+        let (found_steam, found_game) = query_processes_idents();
+        *last_steam_rescan = now;
+        *steam_ident = found_steam;
+        *game_ident = found_game;
+        (found_steam.is_some(), found_game.map(|g| g.pid))
     }
 
-    /// Нативно завершает все найденные процессы с заданным именем через `OpenProcess` + `TerminateProcess`.
-    pub(super) fn terminate_process_by_name(target_ascii_lower: &[u8]) -> Result<usize, String> {
-        let mut killed = 0usize;
-        if !for_each_process(|entry| {
-            if eq_utf16_ascii(&entry.sz_exe_file, target_ascii_lower) && entry.th32_process_id != 0
-            {
-                unsafe {
-                    if let Some(h) = WinHandle::new(OpenProcess(
-                        PROCESS_TERMINATE,
-                        0,
-                        entry.th32_process_id,
-                    )) {
-                        if TerminateProcess(h.0, 1) != 0 {
-                            killed += 1;
-                        }
+    /// Ожидает пробуждение `wake` (shutdown/настройки) или завершение процесса `watch_ident`.
+    /// Проверяет время создания процесса на том же хендле перед ожиданием (защита от PID-reuse).
+    pub(super) fn wait_wake_or_pid(
+        wake: Option<&WinEvent>,
+        watch_ident: Option<ProcessIdentity>,
+        timeout_ms: u32,
+        fallback_poll_ms: u32,
+    ) {
+        let watch_pid = watch_ident.map_or(0, |i| i.pid);
+        let proc_h = if let Some(ident) = watch_ident {
+            let h_opt = WinHandle::open_process(
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                ident.pid,
+            )
+            .or_else(|| WinHandle::open_process(SYNCHRONIZE, ident.pid));
+            if let (Some(ref h), Some(expected_ct)) = (&h_opt, ident.creation_time) {
+                if let Some(actual_ct) = win32_util::query_process_creation_time_by_handle(h) {
+                    if actual_ct != expected_ct {
+                        return;
                     }
                 }
             }
-            true
-        }) {
-            return Err("Не удалось получить снимок процессов Windows".into());
+            h_opt
+        } else {
+            None
+        };
+
+        if watch_pid != 0 && proc_h.is_none() {
+            if let Some(ev) = wake {
+                let handles = [ev.raw_handle()];
+                let res = win32_util::wait_for_multiple_handles(&handles, false, fallback_poll_ms);
+                if res != WAIT_OBJECT_0 && res != WAIT_TIMEOUT {
+                    std::thread::sleep(Duration::from_millis(u64::from(fallback_poll_ms)));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(u64::from(fallback_poll_ms)));
+            }
+            return;
         }
 
-        if killed > 0 {
-            Ok(killed)
+        let mut handles = [std::ptr::null_mut(); 2];
+        let mut count = 0usize;
+        if let Some(ev) = wake {
+            handles[count] = ev.raw_handle();
+            count += 1;
+        }
+        if let Some(ref ph) = proc_h {
+            handles[count] = ph.raw();
+            count += 1;
+        }
+
+        if count == 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+            return;
+        }
+
+        let res = win32_util::wait_for_multiple_handles(&handles[..count], false, timeout_ms);
+        if res == u32::MAX {
+            let sleep_for = if watch_pid != 0 {
+                fallback_poll_ms
+            } else {
+                timeout_ms
+            };
+            std::thread::sleep(Duration::from_millis(u64::from(sleep_for)));
+        }
+    }
+
+    fn collect_pids_by_names(names: &[&[u8]]) -> (bool, Vec<ProcessIdentity>) {
+        let mut targets: Vec<ProcessIdentity> = Vec::new();
+        let ok = win32_util::for_each_process(|entry| {
+            let pid = entry.th32_process_id;
+            if pid != 0
+                && names
+                    .iter()
+                    .any(|&target| win32_util::eq_utf16_ascii(&entry.sz_exe_file, target))
+                && !targets.iter().any(|t| t.pid == pid)
+            {
+                targets.push(ProcessIdentity {
+                    pid,
+                    creation_time: win32_util::query_process_creation_time(pid),
+                });
+            }
+            true
+        });
+        (ok, targets)
+    }
+
+    /// Ждёт завершения конкретных `ProcessIdentity` через `SYNCHRONIZE` + `WaitForMultipleObjects`
+    /// с защитой от PID-reuse и корректным ожиданием при `ERROR_ACCESS_DENIED`.
+    pub(super) fn wait_pids_exit_verified(
+        targets: &[ProcessIdentity],
+        expected_names: &[&[u8]],
+        timeout: Duration,
+        fallback_step_ms: u64,
+    ) -> bool {
+        if targets.is_empty() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let still_alive: Vec<ProcessIdentity> = targets
+                .iter()
+                .copied()
+                .filter(|&t| win32_util::is_pid_identity_alive(t, expected_names))
+                .collect();
+            if still_alive.is_empty() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(now);
+
+            let mut handles = Vec::with_capacity(still_alive.len().min(MAX_WAIT_HANDLES));
+            let mut raw_ptrs = Vec::with_capacity(still_alive.len().min(MAX_WAIT_HANDLES));
+            let mut all_opened = still_alive.len() <= MAX_WAIT_HANDLES;
+            let mut identity_changed = false;
+            if all_opened {
+                for &ident in &still_alive {
+                    if let Some(h) = WinHandle::open_process(
+                        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        ident.pid,
+                    ) {
+                        if let Some(expected_ct) = ident.creation_time {
+                            if let Some(actual_ct) =
+                                win32_util::query_process_creation_time_by_handle(&h)
+                            {
+                                if actual_ct != expected_ct {
+                                    identity_changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        raw_ptrs.push(h.raw());
+                        handles.push(h);
+                    } else {
+                        all_opened = false;
+                        break;
+                    }
+                }
+            }
+
+            if identity_changed {
+                drop(handles);
+                continue;
+            }
+
+            if all_opened && !raw_ptrs.is_empty() {
+                let rem_ms = u32::try_from(rem.as_millis()).unwrap_or(u32::MAX).max(1);
+                let res = win32_util::wait_for_multiple_handles(&raw_ptrs, true, rem_ms);
+                drop(handles);
+                if res == WAIT_TIMEOUT {
+                    return false;
+                }
+                if res < WAIT_OBJECT_0 + raw_ptrs.len() as u32 {
+                    return true;
+                }
+            } else {
+                drop(handles);
+            }
+
+            std::thread::sleep(rem.min(Duration::from_millis(fallback_step_ms)));
+        }
+    }
+
+    /// Ждёт завершения всех процессов с указанными именами через `WaitForMultipleObjects` + fallback.
+    pub(super) fn wait_processes_exit_by_names(names: &[&[u8]], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (snap_ok, targets) = collect_pids_by_names(names);
+            if snap_ok && targets.is_empty() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(now);
+
+            if !targets.is_empty() && !wait_pids_exit_verified(&targets, names, rem, 150) {
+                return false;
+            }
+            if !snap_ok {
+                std::thread::sleep(rem.min(Duration::from_millis(150)));
+            }
+        }
+    }
+
+    /// Сначала аккуратно посылает `WM_CLOSE` видимым главным окнам целевого PID, ждёт до `grace_ms`,
+    /// и применяет верифицированный `TerminateProcess` только к процессам, не закрывшимся штатно.
+    pub(super) fn close_or_terminate_by_name(
+        target_ascii_lower: &[u8],
+        grace_ms: u32,
+    ) -> Result<usize, String> {
+        let (snap_ok, targets) = collect_pids_by_names(&[target_ascii_lower]);
+        if !snap_ok {
+            return Err("Не удалось получить снимок процессов Windows".into());
+        }
+        if targets.is_empty() {
+            return Err("Не удалось закрыть Deadlock (возможно, игра уже закрыта)".into());
+        }
+
+        let raw_pids: Vec<u32> = targets.iter().map(|t| t.pid).collect();
+        struct CloseSearch<'a> {
+            pids: &'a [u32],
+            posted: bool,
+        }
+
+        unsafe extern "system" fn enum_close_cb(hwnd: *mut c_void, l_param: isize) -> i32 {
+            let state = &mut *(l_param as *mut CloseSearch<'_>);
+            let is_visible = IsWindowVisible(hwnd) != 0;
+            let has_owner = !GetWindow(hwnd, GW_OWNER).is_null();
+            let mut win_pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &raw mut win_pid);
+            if should_post_wm_close_to_window(is_visible, has_owner, win_pid, state.pids)
+                && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+            {
+                state.posted = true;
+            }
+            1
+        }
+
+        let mut search = CloseSearch {
+            pids: &raw_pids,
+            posted: false,
+        };
+        unsafe {
+            let _ = EnumWindows(enum_close_cb, (&raw mut search) as isize);
+        }
+
+        let names = [target_ascii_lower];
+        if search.posted && grace_ms > 0 {
+            let _ = wait_pids_exit_verified(
+                &targets,
+                &names,
+                Duration::from_millis(u64::from(grace_ms)),
+                50,
+            );
+        }
+
+        let mut handled = 0usize;
+        let mut access_denied = false;
+        for &target in &targets {
+            match win32_util::terminate_pid_verified(target, &names, 1) {
+                TerminateOutcome::AlreadyExited
+                | TerminateOutcome::Terminated
+                | TerminateOutcome::PidReused => {
+                    handled += 1;
+                }
+                TerminateOutcome::Failed => {
+                    access_denied = true;
+                }
+            }
+        }
+
+        if handled > 0 {
+            Ok(handled)
+        } else if access_denied {
+            Err("Нет прав для завершения процесса Deadlock (возможно, игра запущена от имени администратора)".into())
         } else {
             Err("Не удалось закрыть Deadlock (возможно, игра уже закрыта)".into())
         }
+    }
+}
+
+#[cfg(windows)]
+fn wait_monitor_tick(
+    wake: Option<&WinEvent>,
+    watch_ident: Option<crate::win32_util::ProcessIdentity>,
+    timeout_ms: u32,
+    fallback_poll_ms: u32,
+) {
+    win_procs::wait_wake_or_pid(wake, watch_ident, timeout_ms, fallback_poll_ms);
+}
+
+#[cfg(not(windows))]
+fn wait_monitor_tick(
+    wake: Option<&WinEvent>,
+    _watch_ident: Option<()>,
+    timeout_ms: u32,
+    _fallback_poll_ms: u32,
+) {
+    use crate::game_booster::{wait_event_or_dirs, WaitOutcome};
+    if let Some(ev) = wake {
+        if matches!(wait_event_or_dirs(ev, &[], timeout_ms), WaitOutcome::Error) {
+            std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
     }
 }
 
@@ -547,13 +763,26 @@ fn query_processes() -> (bool, Option<u32>) {
 }
 
 #[cfg(windows)]
-fn check_pids_or_scan(steam_pid: &mut u32, game_pid: &mut u32) -> (bool, Option<u32>) {
-    win_procs::check_pids_or_scan(steam_pid, game_pid)
+fn check_pids_or_scan(
+    steam_ident: &mut Option<crate::win32_util::ProcessIdentity>,
+    game_ident: &mut Option<crate::win32_util::ProcessIdentity>,
+    last_steam_rescan: &mut Instant,
+) -> (bool, Option<u32>) {
+    win_procs::check_pids_or_scan(steam_ident, game_ident, last_steam_rescan)
 }
 
 #[cfg(not(windows))]
-fn check_pids_or_scan(_steam_pid: &mut u32, _game_pid: &mut u32) -> (bool, Option<u32>) {
+fn check_pids_or_scan(
+    _steam_ident: &mut Option<()>,
+    _game_ident: &mut Option<()>,
+    _last_steam_rescan: &mut Instant,
+) -> (bool, Option<u32>) {
     (false, None)
+}
+
+/// Проверяет, запущен ли Steam прямо сейчас (`steam.exe`).
+pub fn is_steam_running() -> bool {
+    query_processes().0
 }
 
 /// Проверяет, запущен ли Deadlock прямо сейчас (`deadlock.exe` или `project8.exe`).
@@ -561,14 +790,75 @@ pub fn is_deadlock_running() -> bool {
     query_processes().1.is_some()
 }
 
-/// Нативно завершает процесс Deadlock (`deadlock.exe` с fallback на `project8.exe`).
+#[cfg(not(windows))]
+fn wait_until_exited(timeout: Duration, mut still_running: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while still_running() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    true
+}
+
+/// Ждёт завершения процесса Deadlock до указанного таймаута (`true` — процесс вышел).
+pub fn wait_deadlock_exit(timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        win_procs::wait_processes_exit_by_names(&[b"deadlock.exe", b"project8.exe"], timeout)
+    }
+    #[cfg(not(windows))]
+    {
+        wait_until_exited(timeout, is_deadlock_running)
+    }
+}
+
+/// Ждёт завершения процесса Steam до указанного таймаута (`true` — процесс вышел).
+pub fn wait_steam_exit(timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        win_procs::wait_processes_exit_by_names(&[b"steam.exe"], timeout)
+    }
+    #[cfg(not(windows))]
+    {
+        wait_until_exited(timeout, is_steam_running)
+    }
+}
+
+/// Запускает штатное завершение клиента Steam (`steam.exe -shutdown`) без консольного окна.
+pub fn request_steam_shutdown(steam_path: &Path) -> Result<(), String> {
+    let configured = steam_path.join("steam.exe");
+    let exe_opt = if !steam_path.as_os_str().is_empty() && configured.is_file() {
+        Some(configured)
+    } else {
+        steam::find_steam_path().map(|p| p.join("steam.exe"))
+    };
+    let exe = exe_opt
+        .filter(|p| p.is_file())
+        .ok_or_else(|| "steam.exe не найден — не удалось закрыть Steam".to_owned())?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("-shutdown");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось отправить команду завершения Steam: {e}"))
+}
+
+/// Аккуратно закрывает процесс Deadlock (`WM_CLOSE` до 1000 мс с fallback на `TerminateProcess`).
 pub fn kill_deadlock() -> Result<String, String> {
     #[cfg(windows)]
     {
-        if win_procs::terminate_process_by_name(b"deadlock.exe").is_ok() {
+        if win_procs::close_or_terminate_by_name(b"deadlock.exe", 1000).is_ok() {
             return Ok("Процесс Deadlock (deadlock.exe) завершён".into());
         }
-        if win_procs::terminate_process_by_name(b"project8.exe").is_ok() {
+        if win_procs::close_or_terminate_by_name(b"project8.exe", 1000).is_ok() {
             return Ok("Процесс Deadlock (project8.exe) завершён".into());
         }
         Err("Не удалось закрыть Deadlock (возможно, игра уже закрыта)".into())
@@ -801,7 +1091,8 @@ pub fn has_autoexec_backup(game_path: &Path) -> bool {
 
 pub fn restore_autoexec_backup(game_path: &Path) -> Result<String, String> {
     let dir = steam::cfg_dir(game_path);
-    let dst = dir.join("autoexec.cfg");
+    let citadel = game_path.join("game").join("citadel");
+    let dst = crate::fs_safe::ensure_safe_path_within(&dir.join("autoexec.cfg"), &citadel)?;
     let bak = find_autoexec_backup(game_path)
         .ok_or_else(|| "Файл резервной копии autoexec.cfg.bak не найден".to_owned())?;
     let bytes = crate::fs_safe::read_bytes_with_retry(&bak)
@@ -839,7 +1130,9 @@ pub fn list_profiles() -> Vec<String> {
 
 pub fn save_profile(name: &str, settings: &Settings) -> Result<String, String> {
     let clean = sanitize_profile_name(name)?;
-    let path = Settings::profiles_dir().join(format!("{clean}.json"));
+    let dir = Settings::profiles_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку профилей: {e}"))?;
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.json")), &dir)?;
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     crate::fs_safe::atomic_write_with_retry(&path, json.as_bytes())
         .map_err(|e| format!("Не удалось сохранить профиль: {e}"))?;
@@ -848,7 +1141,11 @@ pub fn save_profile(name: &str, settings: &Settings) -> Result<String, String> {
 
 pub fn load_profile(name: &str, current: &Settings) -> Result<Settings, String> {
     let clean = sanitize_profile_name(name)?;
-    let path = Settings::profiles_dir().join(format!("{clean}.json"));
+    let dir = Settings::profiles_dir();
+    if !dir.exists() {
+        return Err(format!("Профиль «{clean}» не найден"));
+    }
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.json")), &dir)?;
     let text = crate::fs_safe::read_text_lossy_with_retry(&path)
         .map_err(|e| format!("Не удалось прочитать профиль: {e}"))?;
     let mut loaded: Settings =
@@ -865,19 +1162,25 @@ pub fn load_profile(name: &str, current: &Settings) -> Result<Settings, String> 
 
 pub fn delete_profile(name: &str) -> Result<(), String> {
     let clean = sanitize_profile_name(name)?;
-    let path = Settings::profiles_dir().join(format!("{clean}.json"));
+    let dir = Settings::profiles_dir();
+    if !dir.exists() {
+        return Err(format!("Профиль «{clean}» не найден"));
+    }
+    let path = crate::fs_safe::ensure_safe_path_within(&dir.join(format!("{clean}.json")), &dir)?;
     fs::remove_file(&path).map_err(|e| format!("Не удалось удалить профиль: {e}"))
 }
 
 pub fn export_settings(path: &Path, settings: &Settings) -> Result<(), String> {
+    if crate::fs_safe::is_path_reparse_or_symlink(path) {
+        return Err("Экспорт настроек через символическую ссылку заблокирован".into());
+    }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     crate::fs_safe::atomic_write_with_retry(path, json.as_bytes())
         .map_err(|e| format!("Не удалось экспортировать файл: {e}"))
 }
 
 pub fn import_settings(path: &Path, current: &Settings) -> Result<Settings, String> {
-    let text = crate::fs_safe::read_text_lossy_with_retry(path)
-        .map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let text = crate::fs_safe::read_safe_import_text(path, 2 * 1024 * 1024)?;
     let mut loaded: Settings =
         serde_json::from_str(&text).map_err(|e| format!("Некорректный JSON настроек: {e}"))?;
     if loaded.steam_path.is_empty() || !Path::new(&loaded.steam_path).exists() {
@@ -885,6 +1188,11 @@ pub fn import_settings(path: &Path, current: &Settings) -> Result<Settings, Stri
     }
     if loaded.game_path.is_empty() || !steam::is_valid_game_dir(Path::new(&loaded.game_path)) {
         loaded.game_path = current.game_path.clone();
+    }
+    if !loaded.discord_rpc.app_icon_url.trim().is_empty()
+        && crate::security::validate_user_external_url(&loaded.discord_rpc.app_icon_url).is_err()
+    {
+        loaded.discord_rpc.app_icon_url.clear();
     }
     Ok(loaded)
 }
@@ -912,9 +1220,10 @@ pub fn has_desktop_shortcut() -> bool {
 #[cfg(windows)]
 mod win_shortcut {
     use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::null_mut;
+
+    use crate::win32_util::to_wide_os_z;
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
@@ -1059,10 +1368,6 @@ mod win_shortcut {
         }
     }
 
-    fn to_wide_z(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-
     fn check_hr(hr: i32, stage: &str) -> Result<(), String> {
         if hr < 0 {
             Err(format!("Не удалось создать ярлык ({stage}: 0x{:08X})", hr as u32))
@@ -1099,11 +1404,11 @@ mod win_shortcut {
         }
         let link = ShellLinkGuard(link_raw as *mut IShellLinkW);
 
-        let exe_w = to_wide_z(exe.as_os_str());
-        let args_w = to_wide_z(OsStr::new(args));
-        let wd_w = to_wide_z(wd.as_os_str());
-        let desc_w = to_wide_z(OsStr::new(description));
-        let lnk_w = to_wide_z(lnk.as_os_str());
+        let exe_w = to_wide_os_z(exe.as_os_str());
+        let args_w = to_wide_os_z(OsStr::new(args));
+        let wd_w = to_wide_os_z(wd.as_os_str());
+        let desc_w = to_wide_os_z(OsStr::new(description));
+        let lnk_w = to_wide_os_z(lnk.as_os_str());
 
         unsafe {
             let vt = &*(*link.0).lp_vtbl;
@@ -1130,8 +1435,9 @@ mod win_shortcut {
 pub fn create_desktop_shortcut() -> Result<PathBuf, String> {
     let lnk = desktop_shortcut_path()
         .ok_or_else(|| "Не удалось определить папку Рабочего стола (%USERPROFILE%)".to_owned())?;
-    let exe = std::env::current_exe()
+    let raw_exe = std::env::current_exe()
         .map_err(|e| format!("Не удалось определить путь к ShaurMeaw.exe: {e}"))?;
+    let exe = crate::fs_safe::strip_win32_verbatim_prefix(&raw_exe);
     let wd = exe
         .parent()
         .map(Path::to_path_buf)
@@ -1223,7 +1529,7 @@ pub fn list_addon_mods(game_path: &Path) -> Vec<AddonModEntry> {
         });
     }
 
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by_key(|a| a.name.to_lowercase());
     list
 }
 
@@ -1247,9 +1553,30 @@ pub fn toggle_addon_mod(path: &Path) -> Result<bool, String> {
         return Err("Ожидался файл с расширением .vpk или .vpk.disabled".into());
     };
 
-    let dst = path.with_file_name(new_name);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Некорректный путь к моду".to_owned())?;
+    if crate::fs_safe::is_path_reparse_or_symlink(path) {
+        return Err("Операции с символическими ссылками заблокированы".into());
+    }
+    let raw_dst = path.with_file_name(new_name);
+    let dst = crate::fs_safe::ensure_safe_path_within(&raw_dst, parent)?;
     fs::rename(path, &dst).map_err(|e| format!("Не удалось переключить мод: {e}"))?;
     Ok(target_enabled)
+}
+
+/// Безопасно отключает все активные `.vpk`-моды (переименовывая в `.vpk.disabled`) без удаления файлов.
+pub fn disable_all_addon_mods(game_path: &Path) -> Result<usize, String> {
+    let mut disabled = 0usize;
+    for entry in list_addon_mods(game_path) {
+        if entry.enabled {
+            let now_enabled = toggle_addon_mod(&entry.path)?;
+            if !now_enabled {
+                disabled += 1;
+            }
+        }
+    }
+    Ok(disabled)
 }
 
 /// Параллельно считает потоковый SHA-256 (чанки по 64 КБ через `std::thread::scope`) для всех модов `addons/`.
@@ -1333,6 +1660,12 @@ pub fn install_dropped_files(paths: &[PathBuf], game_path: &Path) -> Result<Stri
         if !is_vpk {
             continue;
         }
+        if crate::fs_safe::is_path_reparse_or_symlink(src) {
+            return Err(format!(
+                "Установка мода {} через символическую ссылку заблокирована",
+                src.display()
+            ));
+        }
         let raw_stem = src
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1343,7 +1676,9 @@ pub fn install_dropped_files(paths: &[PathBuf], game_path: &Path) -> Result<Stri
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Не удалось создать папку addons: {e}"))?;
         let fname = format!("{clean_stem}.vpk");
-        let dst = dir.join(&fname);
+        let citadel = game_path.join("game").join("citadel");
+        let dst = crate::fs_safe::ensure_safe_path_within(&dir.join(&fname), &dir)?;
+        let _ = crate::fs_safe::ensure_safe_path_within(&dst, &citadel)?;
         crate::fs_safe::clear_readonly(&dst);
         fs::copy(src, &dst)
             .map_err(|e| format!("Не удалось скопировать мод {fname}: {e}"))?;
@@ -1365,7 +1700,7 @@ pub fn install_dropped_files(paths: &[PathBuf], game_path: &Path) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     #[test]
     #[cfg(windows)]
@@ -1400,22 +1735,22 @@ mod tests {
     #[cfg(windows)]
     fn test_win32_process_snapshot_queries_cleanly() {
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(size_of::<win_procs::ProcessEntry32W>(), 568);
+        assert_eq!(size_of::<crate::win32_util::ProcessEntry32W>(), 568);
 
         let steam_w: Vec<u16> = "Steam.EXE\0".encode_utf16().collect();
         let game_w: Vec<u16> = "DEADLOCK.EXE\0".encode_utf16().collect();
         let fallback_w: Vec<u16> = "PROJECT8.EXE\0".encode_utf16().collect();
         let helper_w: Vec<u16> = "steamwebhelper.exe\0".encode_utf16().collect();
 
-        assert!(win_procs::eq_utf16_ascii(&steam_w, b"steam.exe"));
-        assert!(win_procs::eq_utf16_ascii(&game_w, b"deadlock.exe"));
-        assert!(win_procs::eq_utf16_ascii(&fallback_w, b"project8.exe"));
-        assert!(!win_procs::eq_utf16_ascii(&helper_w, b"steam.exe"));
-        assert!(!win_procs::eq_utf16_ascii(&steam_w, b"steamwebhelper.exe"));
+        assert!(crate::win32_util::eq_utf16_ascii(&steam_w, b"steam.exe"));
+        assert!(crate::win32_util::eq_utf16_ascii(&game_w, b"deadlock.exe"));
+        assert!(crate::win32_util::eq_utf16_ascii(&fallback_w, b"project8.exe"));
+        assert!(!crate::win32_util::eq_utf16_ascii(&helper_w, b"steam.exe"));
+        assert!(!crate::win32_util::eq_utf16_ascii(&steam_w, b"steamwebhelper.exe"));
 
         // O(1) проверка собственного процесса
-        assert!(win_procs::is_pid_alive(std::process::id()));
-        assert!(!win_procs::is_pid_alive(0));
+        assert!(crate::win32_util::is_pid_alive(std::process::id()));
+        assert!(!crate::win32_util::is_pid_alive(0));
 
         // Проверяем, что нативный опрос процессов Windows выполняется без паники
         let _ = query_processes();
@@ -1558,5 +1893,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_disable_all_addon_mods_disables_only_enabled_vpk() {
+        let root = std::env::temp_dir().join(format!(
+            "shaurmeaw_disable_mods_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let game = root.join("Deadlock");
+        let addons = addons_dir(&game);
+        fs::create_dir_all(&addons).unwrap();
+        fs::write(addons.join("hud.vpk"), b"1").unwrap();
+        fs::write(addons.join("sound.vpk"), b"2").unwrap();
+        fs::write(addons.join("already_off.vpk.disabled"), b"3").unwrap();
+
+        let count = disable_all_addon_mods(&game).unwrap();
+        assert_eq!(count, 2);
+        assert!(addons.join("hud.vpk.disabled").is_file());
+        assert!(addons.join("sound.vpk.disabled").is_file());
+        assert!(addons.join("already_off.vpk.disabled").is_file());
+        assert_eq!(disable_all_addon_mods(&game).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_wait_processes_exit_event_and_timeout() {
+        let missing_start = std::time::Instant::now();
+        assert!(win_procs::wait_processes_exit_by_names(
+            &[b"__shaurmeaw_nonexistent_proc_xyz__.exe"],
+            Duration::from_millis(300)
+        ));
+        assert!(missing_start.elapsed() < Duration::from_millis(250));
+
+        assert!(win_procs::wait_pids_exit_verified(
+            &[],
+            &[],
+            Duration::from_millis(50),
+            10
+        ));
+        let self_pid = std::process::id();
+        let self_ident = crate::win32_util::ProcessIdentity {
+            pid: self_pid,
+            creation_time: crate::win32_util::query_process_creation_time(self_pid),
+        };
+        assert!(!win_procs::wait_pids_exit_verified(
+            &[self_ident],
+            &[],
+            Duration::from_millis(30),
+            10
+        ));
+        // Если creation_time изменился (имитация PID reuse), wait_pids_exit_verified сразу считает исходный процесс завершённым
+        assert!(win_procs::wait_pids_exit_verified(
+            &[crate::win32_util::ProcessIdentity {
+                pid: self_pid,
+                creation_time: Some(1),
+            }],
+            &[],
+            Duration::from_millis(200),
+            10
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_rescan_steam_when_missing_and_wm_close_ignores_hidden_windows() {
+        let base = std::time::Instant::now();
+        let interval = Duration::from_secs(4);
+        assert!(!win_procs::should_rescan_steam(true, base, base + Duration::from_secs(10), interval));
+        assert!(!win_procs::should_rescan_steam(false, base, base + Duration::from_secs(1), interval));
+        assert!(win_procs::should_rescan_steam(false, base, base + Duration::from_secs(5), interval));
+
+        assert!(!win_procs::should_post_wm_close_to_window(false, false, 123, &[123]));
+        assert!(!win_procs::should_post_wm_close_to_window(true, true, 123, &[123]));
+        assert!(!win_procs::should_post_wm_close_to_window(true, false, 999, &[123]));
+        assert!(win_procs::should_post_wm_close_to_window(true, false, 123, &[123]));
     }
 }
